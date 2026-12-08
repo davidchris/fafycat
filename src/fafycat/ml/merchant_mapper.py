@@ -13,15 +13,17 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from datetime import date, datetime
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
+import numpy as np
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..core.database import CategoryORM, MerchantMappingORM, TransactionORM
-from ..core.models import MerchantMapping
-from .feature_extractor import MerchantCleaner
+from ..core.models import MerchantMapping, TransactionInput
+from .feature_extractor import MerchantCleaner, brand_key
 from .human_labels import training_label_criterion
+from .sepa_parser import SepaFieldParser
 
 RULE_OVERRIDE_CONFIDENCE = 0.98
 """Confidence at which a rule decides alone in the single-model Categorizer.
@@ -246,6 +248,251 @@ class MerchantRuleSet:
             category_id=category_id,
             confidence=confidence * PARTIAL_MATCH_PENALTY,
         )
+
+
+BRAND_MATCH_PENALTY = 0.96
+"""Confidence discount when a rule matches via rail-/branch-normalized brand key."""
+
+IBAN_MATCH_PENALTY = 0.96
+"""Confidence discount when a rule matches via validated counterparty IBAN."""
+
+CREDITOR_MATCH_PENALTY = 0.94
+"""Confidence discount when a rule matches via SEPA Creditor-ID."""
+
+BRAND_MATCH_MIN_LENGTH = 4
+"""Minimum character length for a brand-key rule match."""
+
+
+def merchant_purity_map(
+    transactions: list[TransactionInput],
+    labels: np.ndarray,
+    weights: np.ndarray | None = None,
+) -> dict[str, tuple[float, float]]:
+    """Compute historical category purity and weighted count per cleaned merchant.
+
+    Args:
+        transactions: Training transactions.
+        labels: Category ids aligned with ``transactions``.
+        weights: Optional per-row weights; uniform 1.0 when None.
+
+    Returns:
+        Mapping from cleaned merchant pattern to ``(majority_share, total_weight)``.
+    """
+    cleaner = MerchantCleaner()
+    row_weights = np.ones(len(transactions), dtype=float) if weights is None else np.asarray(weights, dtype=float)
+    agg: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    for txn, label, w in zip(transactions, labels, row_weights, strict=True):
+        mc = cleaner.clean(txn.name)
+        if mc:
+            agg[mc][int(label)] += float(w)
+    out: dict[str, tuple[float, float]] = {}
+    for mc, cat_weights in agg.items():
+        total = sum(cat_weights.values())
+        if total > 0:
+            out[mc] = (max(cat_weights.values()) / total, total)
+    return out
+
+
+def lookup_purity(purity_map: dict[str, tuple[float, float]], transactions: list[TransactionInput]) -> np.ndarray:
+    """Look up historical category purity (0.0 for unseen merchants) per transaction."""
+    cleaner = MerchantCleaner()
+    return np.array([purity_map.get(cleaner.clean(txn.name), (0.0, 0.0))[0] for txn in transactions], dtype=float)
+
+
+class MultiTierRuleSet:
+    """Three-tier rule voter matching exact/sign-split, brand/IBAN/Creditor-ID, and partial words.
+
+    Tiers:
+        1. Exact cleaned merchant (with sign-split override when credits and
+           debits for the same merchant consistently belong to different categories).
+        2. Rail-/branch-invariant ``brand_key``, validated ISO 13616 IBAN, or SEPA Creditor-ID.
+        3. Whole-word partial match against exact cleaned merchant patterns.
+    """
+
+    def __init__(
+        self,
+        exact: dict[str, tuple[int, float, int]],
+        exact_sign: dict[tuple[str, int], tuple[int, float, int]] | None = None,
+        brand: dict[str, tuple[int, float, int]] | None = None,
+        creditor: dict[str, tuple[int, float, int]] | None = None,
+        iban: dict[str, tuple[int, float, int]] | None = None,
+    ) -> None:
+        self.exact = exact
+        self.exact_sign = exact_sign or {}
+        self.brand = brand or {}
+        self.creditor = creditor or {}
+        self.iban = iban or {}
+        self._cleaner = MerchantCleaner()
+        self._sepa_parser = SepaFieldParser()
+        self._by_word: dict[str, set[str]] = defaultdict(set)
+        for pat in exact:
+            if len(pat) >= PARTIAL_MATCH_MIN_LENGTH:
+                for word in _words(pat):
+                    self._by_word[word].add(pat)
+
+    @classmethod
+    def from_rule_set(cls, rule_set: MerchantRuleSet) -> "MultiTierRuleSet":
+        """Wrap a plain :class:`MerchantRuleSet` (e.g. from stored mappings or tests)."""
+        exact = {pat: (cid, conf, 1) for pat, (cid, conf) in rule_set.rules.items()}
+        return cls(exact=exact)
+
+    @classmethod
+    def fit(
+        cls,
+        transactions: list[TransactionInput],
+        labels: np.ndarray,
+        weights: np.ndarray | None = None,
+        min_occurrences: int = RULE_MIN_REVIEWS,
+    ) -> "MultiTierRuleSet":
+        """Derive multi-tier rules from labeled transactions without touching the database."""
+        cleaner = MerchantCleaner()
+        sepa = SepaFieldParser()
+        row_weights = np.ones(len(transactions), dtype=float) if weights is None else np.asarray(weights, dtype=float)
+
+        def _build(keys: list[object]) -> dict[Any, tuple[int, float, int]]:
+            agg: dict[Any, dict[int, float]] = defaultdict(lambda: defaultdict(float))
+            counts: Counter[Any] = Counter()
+            for key, label, wi in zip(keys, labels, row_weights, strict=True):
+                if not key:
+                    continue
+                agg[key][int(label)] += float(wi)
+                counts[key] += 1
+            out: dict[Any, tuple[int, float, int]] = {}
+            for key, cat_w in agg.items():
+                total_w = sum(cat_w.values())
+                cnt = counts[key]
+                if cnt < min_occurrences or total_w <= 0:
+                    continue
+                top_cat, top_w = max(cat_w.items(), key=lambda kv: kv[1])
+                share = top_w / total_w
+                if share >= RULE_MIN_SHARE:
+                    out[key] = (top_cat, rule_confidence(share, cnt), cnt)
+            return out
+
+        m_exact = [cleaner.clean(t.name) for t in transactions]
+        m_sign: list[object] = [
+            (mc, 1 if t.amount > 0 else -1) if mc else None for mc, t in zip(m_exact, transactions, strict=True)
+        ]
+        m_brand = [brand_key(t.name, cleaner) for t in transactions]
+        m_cred = [sepa.extract_creditor_id(f"{t.name} {t.purpose}") or "" for t in transactions]
+        m_iban = [sepa.extract_iban(f"{t.name} {t.purpose}") or "" for t in transactions]
+        return cls(
+            exact=_build(list(m_exact)),
+            exact_sign=_build(m_sign),
+            brand=_build(list(m_brand)),
+            creditor=_build(list(m_cred)),
+            iban=_build(list(m_iban)),
+        )
+
+    def get_category(self, merchant_name: str) -> MerchantMapping | None:
+        """Match by merchant name alone (exact -> brand -> partial), compatible with MerchantRuleSet."""
+        mc = self._cleaner.clean(merchant_name)
+        if mc and mc in self.exact:
+            cid, conf, cnt = self.exact[mc]
+            return MerchantMapping(merchant_pattern=mc, category_id=cid, confidence=conf, occurrence_count=cnt)
+        bk = brand_key(merchant_name, self._cleaner)
+        if bk and len(bk) >= BRAND_MATCH_MIN_LENGTH and bk in self.brand:
+            cid, conf, cnt = self.brand[bk]
+            return MerchantMapping(
+                merchant_pattern=bk,
+                category_id=cid,
+                confidence=conf * BRAND_MATCH_PENALTY,
+                occurrence_count=cnt,
+            )
+        return self._partial_match(mc)
+
+    def _partial_match(self, clean_merchant: str) -> MerchantMapping | None:
+        if not clean_merchant:
+            return None
+        merchant_words = _words(clean_merchant)
+        candidates = set().union(*(self._by_word.get(word, set()) for word in merchant_words))
+        matches = [p for p in candidates if p in self.exact and _words(p) <= merchant_words]
+        if not matches:
+            return None
+        pattern = min(matches, key=lambda p: (-len(_words(p)), -len(p), p))
+        cid, conf, cnt = self.exact[pattern]
+        return MerchantMapping(
+            merchant_pattern=pattern,
+            category_id=cid,
+            confidence=conf * PARTIAL_MATCH_PENALTY,
+            occurrence_count=cnt,
+        )
+
+    def match_transaction(self, txn: TransactionInput) -> tuple[MerchantMapping | None, int, int]:
+        """Match a full transaction across all three rule tiers.
+
+        Returns:
+            ``(mapping, tier, support_count)`` where ``tier`` is 1 (exact/sign),
+            2 (brand/IBAN/Creditor-ID), 3 (whole-word partial), or 0 (no match).
+        """
+        mc = self._cleaner.clean(txn.name)
+        sign = 1 if txn.amount > 0 else -1
+
+        if mc and (mc, sign) in self.exact_sign:
+            cid, conf, cnt = self.exact_sign[(mc, sign)]
+            if mc not in self.exact or self.exact[mc][0] != cid:
+                return (
+                    MerchantMapping(merchant_pattern=mc, category_id=cid, confidence=conf, occurrence_count=cnt),
+                    1,
+                    cnt,
+                )
+
+        if mc and mc in self.exact:
+            cid, conf, cnt = self.exact[mc]
+            return (
+                MerchantMapping(merchant_pattern=mc, category_id=cid, confidence=conf, occurrence_count=cnt),
+                1,
+                cnt,
+            )
+
+        bk = brand_key(txn.name, self._cleaner)
+        if bk and len(bk) >= BRAND_MATCH_MIN_LENGTH and bk in self.brand:
+            cid, conf, cnt = self.brand[bk]
+            return (
+                MerchantMapping(
+                    merchant_pattern=bk,
+                    category_id=cid,
+                    confidence=conf * BRAND_MATCH_PENALTY,
+                    occurrence_count=cnt,
+                ),
+                2,
+                cnt,
+            )
+
+        combined_raw = f"{txn.name} {txn.purpose}"
+        iban = self._sepa_parser.extract_iban(combined_raw)
+        if iban and iban in self.iban:
+            cid, conf, cnt = self.iban[iban]
+            return (
+                MerchantMapping(
+                    merchant_pattern=iban,
+                    category_id=cid,
+                    confidence=conf * IBAN_MATCH_PENALTY,
+                    occurrence_count=cnt,
+                ),
+                2,
+                cnt,
+            )
+
+        cred = self._sepa_parser.extract_creditor_id(combined_raw)
+        if cred and cred in self.creditor:
+            cid, conf, cnt = self.creditor[cred]
+            return (
+                MerchantMapping(
+                    merchant_pattern=cred,
+                    category_id=cid,
+                    confidence=conf * CREDITOR_MATCH_PENALTY,
+                    occurrence_count=cnt,
+                ),
+                2,
+                cnt,
+            )
+
+        partial = self._partial_match(mc)
+        if partial is not None:
+            return partial, 3, partial.occurrence_count
+
+        return None, 0, 0
 
 
 class MerchantMapper:

@@ -189,7 +189,9 @@ class PredictionEventORM(Base):
     nb_weight = Column(Float)
     rule_weight = Column(Float)
     lgbm_probs = Column(Text)  # JSON {category_id: prob}
+    linear_probs = Column(Text)  # JSON, absent on older 2-model events
     nb_probs = Column(Text)  # JSON
+    knn_probs = Column(Text)  # JSON, absent on older 2-model events
     rule_probs = Column(Text)  # JSON, absent when no Merchant Rule matched
     ensemble_probs = Column(Text)  # JSON
     meta_features = Column(Text)  # JSON {name: value}, what the stack read beside the votes

@@ -19,6 +19,7 @@ from fafycat.core.models import ModelMetrics, TransactionInput, TransactionPredi
 from fafycat.data.csv_processor import CSVProcessor, create_synthetic_transactions
 from fafycat.ml.categorizer import TransactionCategorizer
 from fafycat.ml.ensemble_categorizer import EnsembleCategorizer
+from fafycat.ml.stack import META_NAMES
 
 # ---------------------------------------------------------------------------
 # Module-scoped fixtures (train once, share across tests in this file)
@@ -228,5 +229,5 @@ class TestEnsembleCategorizerTraining:
             assert 0.0 <= pred.confidence_score <= 1.0
             assert "nb_text_features" in pred.feature_contributions
             assert pred.detail is not None and pred.detail.source == "ensemble"
-            assert len(pred.detail.meta_features) == 14
+            assert set(pred.detail.meta_features) == set(META_NAMES)
             assert sum(pred.detail.ensemble_probs.values()) == pytest.approx(1.0, abs=1e-3)  # rounded to 4 places

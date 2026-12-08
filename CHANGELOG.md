@@ -7,6 +7,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+- **Upgraded stacked ensemble (`3.0-stack`).** The Categorizer now stacks four
+  orthogonal voters (LightGBM with separate merchant/purpose SVD and natural
+  priors, a sparse linear model, cleaned Complement Naive Bayes, and a
+  similarity-kNN voter) alongside multi-tier Merchant Rules (exact/sign-split,
+  brand key, validated IBAN, SEPA Creditor-ID, and whole-word partial matching)
+  using a class-symmetric conditional logit stack calibrated out-of-fold.
+  Rare categories with fewer than 5 samples are retained via rare-aware CV,
+  live reviews immediately refresh the multi-tier rules and similarity index
+  between retrains, and the Audit Trail records and renders all voters.
+  Models trained before this change (`2.1-stack`) must be retrained.
+
+### Fixed
+- **IBAN extraction validates ISO 13616 mod-97 checksums.** Card reference
+  numbers (such as VISA `ARN...` tokens) no longer trigger false-positive
+  IBAN matches, and English `Mandate Reference:` labels are recognized.
+
 ## [0.5.0] - 2026-12-08
 
 ### Fixed

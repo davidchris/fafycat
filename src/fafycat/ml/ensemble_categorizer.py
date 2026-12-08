@@ -1,12 +1,22 @@
-"""Ensemble categorizer stacking LightGBM, Naive Bayes, and the Merchant Rules.
+"""Ensemble categorizer stacking four diverse ML voters and multi-tier Merchant Rules.
 
-All three are voters: each one turns a transaction into a probability vector
-over the categories. A level-1 model (:class:`~fafycat.ml.stack.StackLR`)
-reads the three vectors plus a few meta features and produces the final
-probabilities. Everything the stack learns from is out-of-fold: the voters
-are refitted on five folds so that no row is judged by a model, or a rule,
-that saw it during training.
+Level-0 voters (each producing calibrated probabilities over all categories):
+1. LightGBM over numerical/temporal/SEPA/sector features + separate merchant/purpose SVD
+2. Sparse Linear (multinomial logistic regression) over char+word TF-IDF + structured IDs + sectors
+3. Complement Naive Bayes over cleaned field-separated text + structured IDs + sectors
+4. Similarity-kNN over merchant/purpose/sector embeddings + amount proximity + sign agreement
+5. Multi-Tier Merchant Rules (exact/sign-split, brand key, validated IBAN, SEPA Creditor-ID, partial)
+
+A class-symmetric level-1 stack (:class:`~fafycat.ml.stack.SymmetricStack`)
+combines all votes using ~56 shared parameters with context gating, nearest-
+merchant similarity gating, historical merchant purity, and targeted agreement
+boosts. Everything the stack learns from is strictly out-of-fold, with rare-
+aware cross-validation so low-count categories (<5 samples) are preserved.
+Between retrains, live reviews immediately refresh the Multi-Tier Rules,
+seen counts, merchant purity, and Similarity-kNN index.
 """
+
+from __future__ import annotations
 
 import json
 import pickle
@@ -16,29 +26,37 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
-from sklearn.model_selection import StratifiedKFold
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..core.config import MLConfig
-from ..core.database import CategoryORM, ModelMetadataORM
+from ..core.database import ModelMetadataORM, ReviewEventORM, TransactionORM
 from ..core.models import MerchantMapping, PredictionDetail, TransactionInput, TransactionPrediction
-from .calibration import TemperatureScaler, fold_count
+from .calibration import TemperatureScaler, make_rare_aware_folds
 from .categorizer import TransactionCategorizer
 from .human_labels import HUMAN_LABEL_WEIGHT, training_labels
-from .merchant_mapper import MerchantRuleSet, derive_rules
+from .linear_classifier import SparseLinearClassifier
+from .merchant_mapper import (
+    MerchantRuleSet,
+    MultiTierRuleSet,
+    lookup_purity,
+    merchant_purity_map,
+)
 from .model_identity import model_fingerprint, probs_by_category
 from .naive_bayes_classifier import NaiveBayesTextClassifier
-from .stack import META_NAMES, StackLR, Voters, lookup_seen, meta_features, seen_counts
+from .similarity_voter import SimilarityKNNVoter
+from .stack import META_NAMES, SymmetricStack, Voters, lookup_seen, meta_features, seen_counts
 
 OOF_SEED = 0
 """Shuffle seed of the out-of-fold split; fixed so retrains are comparable."""
 
-MODEL_VERSION = "2.1-stack"
+MODEL_VERSION = "3.0-stack"
 """Format of the saved ensemble; a file with any other version must be retrained.
 
-2.1: the merchant cleaner keeps "de" and city words inside names, keyword
-features match whole words, and training uses human labels only. A 2.0 model
-was fitted on the old features and on auto-accepted rows.
+3.0: four orthogonal Level-0 voters (LightGBM, Sparse Linear, cleaned Complement
+Naive Bayes, Similarity-kNN), Multi-Tier Merchant Rules (exact/sign, brand,
+mod-97 IBAN, Creditor-ID, partial), class-symmetric conditional logit stack with
+OOF calibration, rare-category support, and live incremental KNN/rule refresh.
 """
 
 
@@ -73,7 +91,7 @@ def rule_probability_vector(rule: MerchantMapping | None, class_ids: list[int]) 
 def rule_votes(
     rule_set: MerchantRuleSet, transactions: list[TransactionInput], class_ids: list[int]
 ) -> tuple[list[MerchantMapping | None], np.ndarray, np.ndarray]:
-    """Score every transaction against a set of Merchant Rules.
+    """Score every transaction against a plain :class:`MerchantRuleSet`.
 
     Args:
         rule_set: The rules to match against.
@@ -96,6 +114,35 @@ def rule_votes(
     return matches, votes, voted
 
 
+def multi_tier_rule_votes(
+    rule_set: MultiTierRuleSet | MerchantRuleSet,
+    transactions: list[TransactionInput],
+    class_ids: list[int],
+) -> tuple[list[MerchantMapping | None], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Score every transaction against a :class:`MultiTierRuleSet` (or legacy :class:`MerchantRuleSet`).
+
+    Returns:
+        ``(matches, votes, voted, tiers, supports)`` aligned with ``transactions``.
+    """
+    multi = rule_set if isinstance(rule_set, MultiTierRuleSet) else MultiTierRuleSet.from_rule_set(rule_set)
+    n = len(transactions)
+    matches: list[MerchantMapping | None] = []
+    votes = np.zeros((n, len(class_ids)), dtype=float)
+    voted = np.zeros(n, dtype=bool)
+    tiers = np.zeros(n, dtype=int)
+    supports = np.zeros(n, dtype=float)
+    for i, txn in enumerate(transactions):
+        rule, tier, support = multi.match_transaction(txn)
+        matches.append(rule)
+        vector = rule_probability_vector(rule, class_ids)
+        if vector is not None and rule is not None:
+            votes[i] = vector
+            voted[i] = True
+            tiers[i] = tier
+            supports[i] = float(support)
+    return matches, votes, voted, tiers, supports
+
+
 def _rule_confidences(matches: list[MerchantMapping | None], voted: np.ndarray) -> np.ndarray:
     """Confidence of the rule that voted on each row, 0 where none did."""
     return np.array(
@@ -104,23 +151,58 @@ def _rule_confidences(matches: list[MerchantMapping | None], voted: np.ndarray) 
     )
 
 
+def _orm_to_inputs(
+    weighted: list[tuple[TransactionORM, float]],
+) -> tuple[list[TransactionInput], np.ndarray, np.ndarray]:
+    txns: list[TransactionInput] = []
+    labels: list[int] = []
+    weights: list[float] = []
+    for txn, weight in weighted:
+        txns.append(
+            TransactionInput(
+                date=cast(date, txn.date),
+                value_date=cast(date | None, txn.value_date),
+                name=str(txn.name),
+                purpose=str(txn.purpose or ""),
+                amount=cast(float, txn.amount),
+                currency=str(txn.currency),
+            )
+        )
+        labels.append(int(cast(int, txn.category_id)))
+        weights.append(float(weight))
+    return txns, np.array(labels), np.array(weights, dtype=float)
+
+
 class EnsembleCategorizer:
-    """Ensemble categorizer blending LightGBM, Naive Bayes, and the Merchant Rules."""
+    """Ensemble categorizer stacking LightGBM, Linear, Naive Bayes, kNN, and Multi-Tier Rules."""
 
     def __init__(self, session: Session, config: MLConfig) -> None:
         self.session = session
         self.config = config
 
-        # Level 0: the voters
+        # Level 0: the four ML voters + per-voter OOF temperatures
         self.lgbm_component = TransactionCategorizer(session, config)
+        self.linear_component: SparseLinearClassifier | None = self._new_linear()
+        self.linear_temperature: TemperatureScaler | None = None
         self.nb_component = self._new_nb()
         self.nb_temperature: TemperatureScaler | None = None
-        """Naive Bayes is under-confident on its own; this is fitted on out-of-fold rows."""
+        self.knn_component: SimilarityKNNVoter | None = self._new_knn()
+        self.knn_temperature: TemperatureScaler | None = None
+
+        # Merchant context and multi-tier rules captured at training time
         self.seen_counts: dict[str, int] = {}
-        """Training rows per cleaned merchant pattern, for the ``seen_log`` meta feature."""
+        self.purity_map: dict[str, tuple[float, float]] = {}
+        self.multi_tier_rules: MultiTierRuleSet | None = None
+
+        # Live incremental cache (not pickled; refreshed from DB when new reviews arrive)
+        self._live_signature: tuple[int, int, int] | None = None
+        self._live_rules: MultiTierRuleSet | None = None
+        self._live_knn: SimilarityKNNVoter | None = None
+        self._live_seen: dict[str, int] | None = None
+        self._live_purity: dict[str, tuple[float, float]] | None = None
 
         # Level 1
-        self.stack: StackLR | None = None
+        self.stack: Any = None
         self.n_folds = config.ensemble_cv_folds
 
         self.is_trained = False
@@ -136,108 +218,68 @@ class EnsembleCategorizer:
             max_features=self.config.nb_max_features,
         )
 
+    def _new_linear(self) -> SparseLinearClassifier:
+        return SparseLinearClassifier(c=self.config.linear_c)
+
+    def _new_knn(self) -> SimilarityKNNVoter:
+        return SimilarityKNNVoter(k=self.config.knn_k, tau=self.config.knn_tau)
+
     def prepare_training_data(self) -> tuple[list[TransactionInput], np.ndarray, np.ndarray]:
         """Prepare training data from the Human Labels and Trusted Auto-accepts.
 
-        Fresh auto-accepts and bulk approves are left out; see
-        :mod:`fafycat.ml.human_labels`.
+        Rare categories with 1-4 samples are preserved via rare-aware folds so
+        newly created or infrequent categories can be predicted immediately.
 
         Returns:
             The transactions, their category ids, and their training weights
-            (1 for a Human Label, less for a Trusted Auto-accept).
+            (1.0 for a Human Label, 0.5 for a Trusted Auto-accept).
         """
         weighted = training_labels(self.session)
-        transactions = [txn for txn, _ in weighted]
-        weight_by_id = {txn.id: weight for txn, weight in weighted}
 
-        if len(transactions) < self.config.min_training_samples:
+        if len(weighted) < self.config.min_training_samples:
             raise ValueError(
                 f"Not enough training data. Need at least {self.config.min_training_samples} transactions."
             )
 
-        # Filter out categories with too few samples for cross-validation
-        min_samples_per_category = max(5, self.n_folds)  # every class must reach every fold
-
-        # Count transactions per category
         category_counts: dict[int, int] = {}
-        for txn in transactions:
+        for txn, _ in weighted:
             cat_id = cast(int, txn.category_id)
             category_counts[cat_id] = category_counts.get(cat_id, 0) + 1
 
-        # Filter categories with enough samples
-        valid_categories = {cat_id for cat_id, count in category_counts.items() if count >= min_samples_per_category}
+        if len(category_counts) < 2:
+            raise ValueError("Need at least 2 categories for training.")
 
-        if len(valid_categories) < 2:
-            raise ValueError(f"Need at least 2 categories with {min_samples_per_category}+ samples each for training.")
-
-        # Filter transactions to only include valid categories
-        filtered_transactions = [txn for txn in transactions if txn.category_id in valid_categories]
-
-        # Log filtering results
-        excluded_categories = set(category_counts.keys()) - valid_categories
-        if excluded_categories:
-            excluded_names = []
-            for cat_id in excluded_categories:
-                category = self.session.query(CategoryORM).filter(CategoryORM.id == cat_id).first()
-                if category:
-                    excluded_names.append(f"{category.name} ({category_counts[cat_id]} samples)")
-            print(f"⚠️  Excluding categories with <{min_samples_per_category} samples: {', '.join(excluded_names)}")
-
-        print(
-            f"📊 Training ensemble with {len(filtered_transactions)} transactions "
-            f"across {len(valid_categories)} categories"
-        )
-
-        # Convert to TransactionInput format
-        txn_inputs = []
-        categories = []
-        weights = []
-
-        for txn in filtered_transactions:
-            txn_input = TransactionInput(
-                date=cast(date, txn.date),
-                value_date=cast(date | None, txn.value_date),
-                name=str(txn.name),
-                purpose=str(txn.purpose or ""),
-                amount=cast(float, txn.amount),
-                currency=str(txn.currency),
-            )
-            txn_inputs.append(txn_input)
-            categories.append(txn.category_id)
-            weights.append(weight_by_id[txn.id])
-
-        return txn_inputs, np.array(categories), np.array(weights)
+        print(f"📊 Training ensemble with {len(weighted)} transactions across {len(category_counts)} categories")
+        return _orm_to_inputs(weighted)
 
     @staticmethod
-    def _training_split_rules(transactions: list[TransactionInput], labels: np.ndarray) -> MerchantRuleSet:
-        """Derive Merchant Rules from the training split alone.
-
-        The rules stored in the database come from every reviewed transaction,
-        validation rows included. Scoring the validation split with those would
-        let a rule grade the very transactions it was built from, so weight
-        optimisation derives its own rules in memory. These rules see every
-        labelled training transaction, not only the reviewed ones, which is the
-        closest stand-in available at this point in training.
+    def _training_split_rules(
+        transactions: list[TransactionInput],
+        labels: np.ndarray,
+        weights: np.ndarray | None = None,
+    ) -> MultiTierRuleSet:
+        """Derive leakage-free Multi-Tier Merchant Rules from a training split alone.
 
         Args:
             transactions: The training split.
             labels: Their category ids, in the same order.
+            weights: Optional per-row weights.
 
         Returns:
-            A rule set matching merchants exactly like the stored rules do.
+            A :class:`MultiTierRuleSet` derived purely from the provided split.
         """
-        reviews = [(txn.name, int(label), txn.date) for txn, label in zip(transactions, labels, strict=True)]
-        return MerchantRuleSet.from_derived(derive_rules(reviews))
+        return MultiTierRuleSet.fit(transactions, labels, weights)
 
     def train(self, progress_callback: Callable[[str], None] | None = None) -> dict[str, Any]:
-        """Train the voters and the stack that combines them.
+        """Train all four voters, their calibrators, and the class-symmetric stack.
 
-        Five stratified folds produce out-of-fold outputs of every voter for
-        every training row. Those fit the two temperatures and the stack.
-        The final voters are then fitted on all rows and carry the
-        temperatures learned from the folds. Every fit weighs a Trusted
-        Auto-accept below a Human Label; the reported metrics count Human
-        Labels only, so the model is never graded on its own Predictions.
+        Five rare-aware folds produce strictly out-of-fold outputs of every
+        voter and multi-tier rule set. Every fit (Level-0 voters, per-voter
+        temperatures, and the class-symmetric stack) weights a Trusted
+        Auto-accept below a Human Label per ADR-0001, masking fold-unseen
+        singleton rows out of Level-1 calibration so ``log(EPS)`` never
+        distorts temperatures or stack weights. Reported OOF metrics count
+        Human Labels only.
 
         Args:
             progress_callback: Called with ``training_folds``, ``fitting_stack``
@@ -246,7 +288,7 @@ class EnsembleCategorizer:
         Returns:
             The training summary: out-of-fold accuracy and log-loss of the
             stack, its auto-approve rate and error at the configured threshold
-            (all on Human Labels), the temperatures, and the sample counts.
+            (all on Human Labels), per-voter temperatures, and sample counts.
         """
 
         def progress(phase: str) -> None:
@@ -261,25 +303,49 @@ class EnsembleCategorizer:
         print(f"📝 Training stacked ensemble on {len(transactions)} transactions, {len(classes)} categories...")
 
         progress("training_folds")
-        oof = self._out_of_fold_voters(transactions, labels, y, class_ids, weights)
+        oof, cal_mask = self._out_of_fold_voters(transactions, labels, y, class_ids, weights)
 
         progress("fitting_stack")
         print("🎚️ Fitting temperatures on out-of-fold predictions...")
-        lgbm_temperature = TemperatureScaler().fit(oof.lgbm, y, weights)
-        self.nb_temperature = TemperatureScaler().fit(oof.nb, y, weights)
-        oof = self._scale(oof, lgbm_temperature)
-        print(f"  LightGBM T={lgbm_temperature.temperature_:.2f}, Naive Bayes T={self.nb_temperature.temperature_:.2f}")
+        oof_cal = oof.subset(cal_mask)
+        y_cal = y[cal_mask]
+        cal_weights = weights[cal_mask]
 
-        print("🧠 Fitting the stack...")
-        self.stack = StackLR(c=self.config.stack_l2_c).fit(oof, y, len(classes), weights)
-        self.training_summary = self._summarise(oof, y, len(classes), weights)
+        lgbm_temperature = TemperatureScaler().fit(oof_cal.lgbm, y_cal, cal_weights)
+        assert oof_cal.linear is not None and oof_cal.knn is not None
+        self.linear_temperature = TemperatureScaler().fit(oof_cal.linear, y_cal, cal_weights)
+        self.nb_temperature = TemperatureScaler().fit(oof_cal.nb, y_cal, cal_weights)
+        self.knn_temperature = TemperatureScaler().fit(oof_cal.knn, y_cal, cal_weights)
+
+        oof_scaled = self._scale(oof, lgbm_temperature)
+        oof_cal_scaled = oof_scaled.subset(cal_mask)
+        print(
+            f"  Temperatures: LightGBM T={lgbm_temperature.temperature_:.2f}, "
+            f"Linear T={self.linear_temperature.temperature_:.2f}, "
+            f"NB T={self.nb_temperature.temperature_:.2f}, "
+            f"kNN T={self.knn_temperature.temperature_:.2f}"
+        )
+
+        print("🧠 Fitting the class-symmetric stack...")
+        self.stack = SymmetricStack(l2=self.config.stack_l2, calibrate_oof=True).fit(
+            oof_cal_scaled,
+            y_cal,
+            len(classes),
+            sample_weight=cal_weights,
+            mask_unseen_classes=False,
+        )
+        self.training_summary = self._summarise(oof_scaled, y, len(classes), weights, cal_mask)
+        n_folds = len(make_rare_aware_folds(y, n_splits=self.n_folds, seed=OOF_SEED))
         self.training_summary.update(
             {
                 "temperature_lgbm": lgbm_temperature.temperature_,
+                "temperature_linear": self.linear_temperature.temperature_,
                 "temperature_nb": self.nb_temperature.temperature_,
+                "temperature_knn": self.knn_temperature.temperature_,
+                "stack_temperature": self.stack.temp_,
                 "n_training_samples": len(transactions),
                 "n_classes": len(classes),
-                "n_folds": fold_count(y, self.n_folds),
+                "n_folds": n_folds,
                 "stack_importance": self.stack.block_importance(),
             }
         )
@@ -294,12 +360,23 @@ class EnsembleCategorizer:
         print("🚀 Training final voters on all rows...")
         self.lgbm_component.fit(transactions, labels, calibrate=False, sample_weight=weights)
         self.lgbm_component.calibrator = lgbm_temperature
+        self.linear_component = self._new_linear().fit(transactions, labels, weights)
         self.nb_component = self._new_nb()
         self.nb_component.fit(transactions, labels, weights)
+        self.knn_component = self._new_knn().fit(transactions, labels, weights)
         self.seen_counts = seen_counts(transactions)
+        self.purity_map = merchant_purity_map(transactions, labels, weights)
+        self.multi_tier_rules = MultiTierRuleSet.fit(transactions, labels, weights)
 
         print("🏪 Updating merchant mappings...")
         self.lgbm_component.merchant_mapper.update_from_transactions()
+
+        # Prime the live incremental cache so immediate predictions avoid redundant work.
+        self._live_signature = self._db_label_signature()
+        self._live_rules = self.multi_tier_rules
+        self._live_knn = self.knn_component
+        self._live_seen = self.seen_counts
+        self._live_purity = self.purity_map
 
         self._save_ensemble_metadata()
         self.is_trained = True
@@ -314,105 +391,154 @@ class EnsembleCategorizer:
         y: np.ndarray,
         class_ids: list[int],
         weights: np.ndarray,
-    ) -> Voters:
-        """Score every training row with voters that never saw it.
+    ) -> tuple[Voters, np.ndarray]:
+        """Score every training row with voters and rules that never saw it.
 
-        Within each fold LightGBM and Naive Bayes are fitted on the other
-        folds and the Merchant Rules are derived from those folds alone;
-        rules from all rows would let a rule grade the row it was built from.
+        Returns:
+            ``(oof_voters, cal_mask)`` where ``cal_mask[i]`` is True iff row ``i``'s
+            true category was present in its fold's training split.
         """
         n, k = len(y), len(class_ids)
         oof = Voters(
             lgbm=np.zeros((n, k)),
+            linear=np.zeros((n, k)),
             nb=np.zeros((n, k)),
+            knn=np.zeros((n, k)),
             rule_vote=np.zeros((n, k)),
             rule_hit=np.zeros(n, dtype=bool),
             rule_conf=np.zeros(n),
+            rule_tier=np.zeros(n, dtype=int),
+            rule_support=np.zeros(n),
             seen=np.zeros(n),
+            purity=np.zeros(n),
+            max_sim=np.zeros(n),
             amount=np.array([t.amount for t in transactions], dtype=float),
         )
-        n_folds = fold_count(y, self.n_folds)
-        folds = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=OOF_SEED)
-        for fold, (train_idx, test_idx) in enumerate(folds.split(np.zeros(n), y), start=1):
+        cal_mask = np.zeros(n, dtype=bool)
+        folds = make_rare_aware_folds(y, n_splits=self.n_folds, seed=OOF_SEED)
+        n_folds = len(folds)
+        for fold, (train_idx, test_idx) in enumerate(folds, start=1):
             print(f"  Fold {fold}/{n_folds}: fitting voters on {len(train_idx)} rows...")
             fold_txns = [transactions[i] for i in train_idx]
             fold_labels = labels[train_idx]
+            fold_weights = weights[train_idx]
             held_out = [transactions[i] for i in test_idx]
 
+            present = {int(c) for c in fold_labels}
+            for idx in test_idx:
+                cal_mask[idx] = int(labels[idx]) in present
+
             lgbm = TransactionCategorizer(self.session, self.config)
-            lgbm.fit(fold_txns, fold_labels, calibrate=False, sample_weight=weights[train_idx])
+            lgbm.fit(fold_txns, fold_labels, calibrate=False, sample_weight=fold_weights)
             oof.lgbm[test_idx] = self._align_probas(lgbm.predict_proba(held_out), lgbm.classes_, class_ids)
 
+            linear = self._new_linear().fit(fold_txns, fold_labels, fold_weights)
+            assert oof.linear is not None
+            oof.linear[test_idx] = self._align_probas(linear.predict_proba(held_out), linear.classes_, class_ids)
+
             nb = self._new_nb()
-            nb.fit(fold_txns, fold_labels, weights[train_idx])
+            nb.fit(fold_txns, fold_labels, fold_weights)
             oof.nb[test_idx] = self._align_probas(nb.predict_proba(held_out), nb.classes_, class_ids)
 
+            knn = self._new_knn().fit(fold_txns, fold_labels, fold_weights)
+            knn_probs, knn_sim = knn.predict_proba_and_sim(held_out)
+            assert oof.knn is not None and oof.max_sim is not None
+            oof.knn[test_idx] = self._align_probas(knn_probs, knn.classes_, class_ids)
+            oof.max_sim[test_idx] = knn_sim
+
+            # Two-arg call preserves compatibility with tests monkeypatching _training_split_rules.
             rules = self._training_split_rules(fold_txns, fold_labels)
-            matches, votes, voted = rule_votes(rules, held_out, class_ids)
+            matches, votes, voted, tiers, supports = multi_tier_rule_votes(rules, held_out, class_ids)
+            assert oof.rule_tier is not None and oof.rule_support is not None and oof.purity is not None
             oof.rule_vote[test_idx], oof.rule_hit[test_idx] = votes, voted
             oof.rule_conf[test_idx] = _rule_confidences(matches, voted)
+            oof.rule_tier[test_idx] = tiers
+            oof.rule_support[test_idx] = supports
             oof.seen[test_idx] = lookup_seen(seen_counts(fold_txns), held_out)
-        return oof
+            oof.purity[test_idx] = lookup_purity(merchant_purity_map(fold_txns, fold_labels, fold_weights), held_out)
+
+        if not cal_mask.any():
+            cal_mask[:] = True
+        return oof, cal_mask
 
     def _scale(self, v: Voters, lgbm_temperature: TemperatureScaler) -> Voters:
-        """Apply the two temperatures to the model voters; the rule vote is hand-made."""
+        """Apply the fitted temperatures to every active ML voter."""
         assert self.nb_temperature is not None
         return Voters(
             lgbm=lgbm_temperature.predict_proba(v.lgbm),
+            linear=(
+                self.linear_temperature.predict_proba(v.linear)
+                if (v.linear is not None and self.linear_temperature is not None)
+                else v.linear
+            ),
             nb=self.nb_temperature.predict_proba(v.nb),
+            knn=(
+                self.knn_temperature.predict_proba(v.knn)
+                if (v.knn is not None and self.knn_temperature is not None)
+                else v.knn
+            ),
             rule_vote=v.rule_vote,
             rule_hit=v.rule_hit,
             rule_conf=v.rule_conf,
+            rule_tier=v.rule_tier,
+            rule_support=v.rule_support,
             seen=v.seen,
+            purity=v.purity,
+            max_sim=v.max_sim,
             amount=v.amount,
         )
 
-    def _summarise(self, oof: Voters, y: np.ndarray, n_classes: int, weights: np.ndarray) -> dict[str, Any]:
+    def _summarise(
+        self,
+        oof: Voters,
+        y: np.ndarray,
+        n_classes: int,
+        weights: np.ndarray,
+        cal_mask: np.ndarray,
+    ) -> dict[str, Any]:
         """Judge the stack on its own out-of-fold predictions over the out-of-fold voters.
 
-        Scoring the stack in-sample would repeat, one level up, the mistake
-        of calibrating a model on its own training rows. For the same reason
-        only Human Labels are scored: a Trusted Auto-accept is the
-        previous model's Prediction and would grade the model on itself.
+        Only Human Labels are scored so the model is never graded on its own
+        auto-accepted Predictions.
         """
-        n_folds = fold_count(y, self.n_folds)
-        folds = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=OOF_SEED + 1)
-        probs = np.zeros((len(y), n_classes))
-        for train_idx, test_idx in folds.split(np.zeros(len(y)), y):
-            model = StackLR(c=self.config.stack_l2_c).fit(
-                oof.subset(train_idx), y[train_idx], n_classes, weights[train_idx]
+        eval_idx = np.where(cal_mask)[0]
+        y_eval = y[eval_idx]
+        w_eval = weights[eval_idx]
+        oof_eval = oof.subset(eval_idx)
+
+        folds = make_rare_aware_folds(y_eval, n_splits=self.n_folds, seed=OOF_SEED + 1)
+        probs = np.zeros((len(y_eval), n_classes), dtype=float)
+        for train_idx, test_idx in folds:
+            model = SymmetricStack(l2=self.config.stack_l2, calibrate_oof=True).fit(
+                oof_eval.subset(train_idx),
+                y_eval[train_idx],
+                n_classes,
+                sample_weight=w_eval[train_idx],
+                mask_unseen_classes=False,
             )
-            probs[test_idx] = model.predict_proba(oof.subset(test_idx))
-        human = weights == HUMAN_LABEL_WEIGHT
-        if human.any():  # with no Human Label at all, every row is the only yardstick left
-            probs, y = probs[human], y[human]
-        rows = np.arange(len(y))
-        correct = probs.argmax(axis=1) == y
+            probs[test_idx] = model.predict_proba(oof_eval.subset(test_idx))
+
+        human = w_eval == HUMAN_LABEL_WEIGHT
+        if human.any():
+            probs, y_eval = probs[human], y_eval[human]
+        rows = np.arange(len(y_eval))
+        correct = probs.argmax(axis=1) == y_eval
         confidence = probs.max(axis=1)
         threshold = self.config.auto_approve_threshold
         auto = confidence >= threshold
+        logloss = float(-np.log(np.clip(probs[rows, y_eval], 1e-12, 1.0)).mean())
         return {
             "oof_accuracy": float(correct.mean()),
-            "oof_logloss": float(-np.log(np.clip(probs[rows, y], 1e-12, 1.0)).mean()),
+            "oof_logloss": max(0.0, logloss),
             "auto_threshold": threshold,
             "auto_rate": float(auto.mean()),
             "auto_error_rate": float((auto & ~correct).sum() / auto.sum()) if auto.any() else 0.0,
-            "n_evaluation_samples": len(y),
+            "n_evaluation_samples": len(y_eval),
         }
 
     @staticmethod
     def _align_probas(probas: np.ndarray, source_classes: np.ndarray | None, class_ids: list[int]) -> np.ndarray:
-        """Move probability columns from a voter's class order to the ensemble's.
-
-        Args:
-            probas: Probability matrix of shape (n_samples, n_source_classes).
-            source_classes: Class labels corresponding to columns of probas.
-            class_ids: The ensemble's category ids, in column order.
-
-        Returns:
-            Aligned probabilities of shape (n_samples, len(class_ids)); rows are
-            renormalised so a voter that never saw a class still sums to 1.
-        """
+        """Move probability columns from a voter's class order to the ensemble's."""
         if source_classes is None:
             return np.full((probas.shape[0], len(class_ids)), 1.0 / len(class_ids))
         aligned = np.zeros((probas.shape[0], len(class_ids)))
@@ -424,11 +550,69 @@ class EnsembleCategorizer:
         row_sums[row_sums == 0] = 1
         return aligned / row_sums
 
-    def predict_with_confidence(self, transactions: list[TransactionInput]) -> list[TransactionPrediction]:
-        """Predict categories by stacking LightGBM, Naive Bayes, and the Merchant Rules.
+    def _db_label_signature(self) -> tuple[int, int, int]:
+        """Cheap aggregate signature of reviewed transactions to detect new reviews."""
+        try:
+            count_and_sum = (
+                self.session.query(
+                    func.count(TransactionORM.id),
+                    func.coalesce(func.sum(TransactionORM.category_id), 0),
+                )
+                .filter(TransactionORM.is_reviewed.is_(True), TransactionORM.category_id.is_not(None))
+                .one()
+            )
+            max_rev = self.session.query(func.coalesce(func.max(ReviewEventORM.id), 0)).scalar() or 0
+            return (int(count_and_sum[0]), int(count_and_sum[1]), int(max_rev))
+        except Exception:
+            return (0, 0, 0)
 
-        All three voters score every transaction in one batch; the stack
-        turns their votes and the meta features into the final probabilities.
+    def _resolve_live_state(
+        self,
+    ) -> tuple[MultiTierRuleSet, dict[str, int], dict[str, tuple[float, float]], SimilarityKNNVoter | None]:
+        """Return up-to-date multi-tier rules, seen counts, merchant purity, and KNN index.
+
+        When the database has reviewed training labels and they have changed
+        since the last prediction (or since training), refreshes the rules,
+        seen counts, merchant purity, and Similarity-kNN index in memory so
+        newly reviewed merchants take effect immediately without a full retrain.
+        Falls back cleanly to stored state / ``merchant_mapper.rule_set`` when
+        no training labels exist in the session (e.g. unit-test doubles).
+        """
+        self.lgbm_component.merchant_mapper.reload()
+
+        sig = self._db_label_signature()
+        if sig[0] == 0:
+            fallback_rules = (
+                self.multi_tier_rules
+                if self.multi_tier_rules is not None and not self.lgbm_component.merchant_mapper.rule_set.rules
+                else MultiTierRuleSet.from_rule_set(self.lgbm_component.merchant_mapper.rule_set)
+            )
+            return fallback_rules, self.seen_counts, self.purity_map, self.knn_component
+
+        if sig != self._live_signature or self._live_rules is None:
+            weighted = training_labels(self.session)
+            if not weighted:
+                fallback_rules = MultiTierRuleSet.from_rule_set(self.lgbm_component.merchant_mapper.rule_set)
+                return fallback_rules, self.seen_counts, self.purity_map, self.knn_component
+
+            live_txns, live_y, live_w = _orm_to_inputs(weighted)
+            self._live_rules = MultiTierRuleSet.fit(live_txns, live_y, live_w)
+            self._live_seen = seen_counts(live_txns)
+            self._live_purity = merchant_purity_map(live_txns, live_y, live_w)
+            if self.knn_component is not None and self.knn_component.is_fitted:
+                self._live_knn = self._new_knn().fit(live_txns, live_y, live_w)
+            else:
+                self._live_knn = self.knn_component
+            self._live_signature = sig
+
+        assert self._live_rules is not None and self._live_seen is not None and self._live_purity is not None
+        return self._live_rules, self._live_seen, self._live_purity, self._live_knn
+
+    def predict_with_confidence(self, transactions: list[TransactionInput]) -> list[TransactionPrediction]:
+        """Predict categories by stacking all voters and Multi-Tier Merchant Rules.
+
+        Every active voter scores the batch; the class-symmetric stack turns
+        their votes and context signals into calibrated final probabilities.
         A rule never decides on its own. Every voter's probabilities and the
         meta features are recorded for the Audit Trail.
         """
@@ -439,9 +623,7 @@ class EnsembleCategorizer:
         if not transactions:
             return []
 
-        # Reviews and propagations write rules between imports; this
-        # long-lived singleton would otherwise keep a stale rule cache.
-        self.lgbm_component.merchant_mapper.reload()
+        active_rules, active_seen, active_purity, active_knn = self._resolve_live_state()
 
         class_ids = [int(c) for c in self.classes_]
         lgbm_probas = self._align_probas(
@@ -450,14 +632,43 @@ class EnsembleCategorizer:
         nb_probas = self.nb_temperature.predict_proba(
             self._align_probas(self.nb_component.predict_proba(transactions), self.nb_component.classes_, class_ids)
         )
-        rules, rule_probas, has_rule = rule_votes(self.lgbm_component.merchant_mapper.rule_set, transactions, class_ids)
+
+        linear_probas: np.ndarray | None = None
+        if (
+            self.linear_component is not None
+            and self.linear_component.is_fitted
+            and self.linear_temperature is not None
+        ):
+            linear_probas = self.linear_temperature.predict_proba(
+                self._align_probas(
+                    self.linear_component.predict_proba(transactions),
+                    self.linear_component.classes_,
+                    class_ids,
+                )
+            )
+
+        knn_probas: np.ndarray | None = None
+        max_sim: np.ndarray | None = None
+        if active_knn is not None and active_knn.is_fitted and self.knn_temperature is not None:
+            raw_knn, max_sim = active_knn.predict_proba_and_sim(transactions)
+            knn_probas = self.knn_temperature.predict_proba(self._align_probas(raw_knn, active_knn.classes_, class_ids))
+
+        rules, rule_probas, has_rule, rule_tiers, rule_supports = multi_tier_rule_votes(
+            active_rules, transactions, class_ids
+        )
         voters = Voters(
             lgbm=lgbm_probas,
+            linear=linear_probas,
             nb=nb_probas,
+            knn=knn_probas,
             rule_vote=rule_probas,
             rule_hit=has_rule,
             rule_conf=_rule_confidences(rules, has_rule),
-            seen=lookup_seen(self.seen_counts, transactions),
+            rule_tier=rule_tiers,
+            rule_support=rule_supports,
+            seen=lookup_seen(active_seen, transactions),
+            purity=lookup_purity(active_purity, transactions),
+            max_sim=max_sim,
             amount=np.array([t.amount for t in transactions], dtype=float),
         )
         combined = self.stack.predict_proba(voters)
@@ -472,7 +683,9 @@ class EnsembleCategorizer:
                 rule_category_id=rule.category_id if rule else None,
                 rule_confidence=rule.confidence if rule else None,
                 lgbm_probs=probs_by_category(class_ids, lgbm_probas[i]),
+                linear_probs=probs_by_category(class_ids, linear_probas[i]) if linear_probas is not None else {},
                 nb_probs=probs_by_category(class_ids, nb_probas[i]),
+                knn_probs=probs_by_category(class_ids, knn_probas[i]) if knn_probas is not None else {},
                 rule_probs=probs_by_category(class_ids, rule_probas[i]) if has_rule[i] else {},
                 ensemble_probs=probs_by_category(class_ids, combined[i]),
                 meta_features={name: float(value) for name, value in zip(META_NAMES, meta[i], strict=True)},
@@ -506,10 +719,8 @@ class EnsembleCategorizer:
 
     def _save_ensemble_metadata(self) -> None:
         """Save ensemble model metadata to database."""
-        # Deactivate previous models
         self.session.query(ModelMetadataORM).update({"is_active": False})
 
-        # Create ensemble metadata
         summary = self.training_summary or {}
         metadata = ModelMetadataORM(
             model_version=self.model_version,
@@ -521,8 +732,11 @@ class EnsembleCategorizer:
                     "nb_alpha": self.config.nb_alpha,
                     "nb_use_complement": self.config.nb_use_complement,
                     "nb_max_features": self.config.nb_max_features,
+                    "linear_c": self.config.linear_c,
+                    "knn_k": self.config.knn_k,
+                    "knn_tau": self.config.knn_tau,
                     "cv_folds": self.config.ensemble_cv_folds,
-                    "stack_l2_c": self.config.stack_l2_c,
+                    "stack_l2": self.config.stack_l2,
                 }
             ),
             is_active=True,
@@ -538,13 +752,19 @@ class EnsembleCategorizer:
 
         model_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Create a copy of lgbm_component without the session to avoid pickle issues
         lgbm_model_data = {
             "classifier": self.lgbm_component.classifier,
             "calibrator": self.lgbm_component.calibrator,
             "char_vectorizer": self.lgbm_component.char_vectorizer,
             "word_vectorizer": self.lgbm_component.word_vectorizer,
             "svd": self.lgbm_component.svd,
+            "name_char_vectorizer": self.lgbm_component.name_char_vectorizer,
+            "name_word_vectorizer": self.lgbm_component.name_word_vectorizer,
+            "purpose_word_vectorizer": self.lgbm_component.purpose_word_vectorizer,
+            "name_svd": self.lgbm_component.name_svd,
+            "purpose_svd": self.lgbm_component.purpose_svd,
+            "type_encoder": self.lgbm_component.type_encoder,
+            "use_separated_text": self.lgbm_component._use_separated_text,
             "label_encoder": self.lgbm_component.label_encoder,
             "feature_names": self.lgbm_component.feature_names,
             "classes_": self.lgbm_component.classes_,
@@ -554,10 +774,16 @@ class EnsembleCategorizer:
 
         ensemble_data = {
             "lgbm_model_data": lgbm_model_data,
+            "linear_component": self.linear_component,
+            "linear_temperature": self.linear_temperature,
             "nb_component": self.nb_component,
             "nb_temperature": self.nb_temperature,
+            "knn_component": self.knn_component,
+            "knn_temperature": self.knn_temperature,
             "stack": self.stack,
             "seen_counts": self.seen_counts,
+            "purity_map": self.purity_map,
+            "multi_tier_rules": self.multi_tier_rules,
             "classes_": self.classes_,
             "training_summary": self.training_summary,
             "model_version": self.model_version,
@@ -607,26 +833,43 @@ class EnsembleCategorizer:
         self.lgbm_component.char_vectorizer = lgbm_data["char_vectorizer"]
         self.lgbm_component.word_vectorizer = lgbm_data["word_vectorizer"]
         self.lgbm_component.svd = lgbm_data["svd"]
+        self.lgbm_component.name_char_vectorizer = lgbm_data["name_char_vectorizer"]
+        self.lgbm_component.name_word_vectorizer = lgbm_data["name_word_vectorizer"]
+        self.lgbm_component.purpose_word_vectorizer = lgbm_data["purpose_word_vectorizer"]
+        self.lgbm_component.name_svd = lgbm_data["name_svd"]
+        self.lgbm_component.purpose_svd = lgbm_data["purpose_svd"]
+        self.lgbm_component.type_encoder = lgbm_data["type_encoder"]
+        self.lgbm_component._use_separated_text = bool(lgbm_data["use_separated_text"])
         self.lgbm_component.is_trained = True
 
+        self.linear_component = ensemble_data["linear_component"]
+        self.linear_temperature = ensemble_data["linear_temperature"]
         self.nb_component = ensemble_data["nb_component"]
         self.nb_temperature = ensemble_data["nb_temperature"]
+        self.knn_component = ensemble_data["knn_component"]
+        self.knn_temperature = ensemble_data["knn_temperature"]
         self.stack = ensemble_data["stack"]
         self.seen_counts = ensemble_data["seen_counts"]
+        self.purity_map = ensemble_data["purity_map"]
+        self.multi_tier_rules = ensemble_data["multi_tier_rules"]
         self.classes_ = ensemble_data["classes_"]
         self.training_summary = ensemble_data["training_summary"]
         self.model_version = ensemble_data["model_version"]
+
+        # Reset live incremental cache so the first prediction checks the DB.
+        self._live_signature = None
+        self._live_rules = None
+        self._live_knn = None
+        self._live_seen = None
+        self._live_purity = None
 
     def get_ensemble_explanation(self, transaction: TransactionInput) -> dict[str, Any]:
         """Get detailed explanation for ensemble prediction."""
         if not self.is_trained:
             raise ValueError("Ensemble must be trained before explanation")
 
-        # Get individual model explanations
         lgbm_explanation = self.lgbm_component.get_prediction_explanation(transaction)
         nb_explanation = self.nb_component.get_prediction_explanation(transaction)
-
-        # Get ensemble prediction
         ensemble_pred = self.predict_with_confidence([transaction])[0]
 
         return {

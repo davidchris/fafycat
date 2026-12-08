@@ -16,7 +16,7 @@ from scipy.sparse import hstack as sparse_hstack
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder
+from sklearn.preprocessing import LabelEncoder, OneHotEncoder
 from sqlalchemy.orm import Session
 
 from ..core.config import MLConfig
@@ -25,6 +25,7 @@ from ..core.models import ModelMetrics, PredictionDetail, TransactionInput, Tran
 from .calibration import TemperatureScaler, oof_probs
 from .feature_extractor import FeatureExtractor
 from .human_labels import HUMAN_LABEL_WEIGHT, training_labels
+from .linear_classifier import _fit_tfidf_safe, _transform_tfidf_safe
 from .merchant_mapper import RULE_OVERRIDE_CONFIDENCE, MerchantMapper
 from .model_identity import model_fingerprint, probs_by_category
 
@@ -51,10 +52,29 @@ class TransactionCategorizer:
         self.feature_extractor = FeatureExtractor()
         self.merchant_mapper = MerchantMapper(session)
 
-        # ML components — combined char + word TF-IDF with SVD
+        # ML components — field-separated merchant and purpose TF-IDF -> SVD + type OHE
         self.char_vectorizer = TfidfVectorizer(**config.tfidf_char_params)
         self.word_vectorizer: TfidfVectorizer | None = TfidfVectorizer(**config.tfidf_word_params)
         self.svd: TruncatedSVD | None = TruncatedSVD(n_components=config.svd_n_components, random_state=42)
+        self.name_char_vectorizer: TfidfVectorizer | None = TfidfVectorizer(**config.tfidf_char_params)
+        self.name_word_vectorizer: TfidfVectorizer | None = TfidfVectorizer(**config.tfidf_word_params)
+        self.purpose_word_vectorizer: TfidfVectorizer | None = TfidfVectorizer(
+            analyzer="word",
+            ngram_range=(1, 2),
+            min_df=2,
+            max_df=0.95,
+            max_features=1500,
+            sublinear_tf=True,
+            token_pattern=r"(?u)\b\w{2,}\b",
+        )
+        self.name_svd: TruncatedSVD | None = TruncatedSVD(
+            n_components=min(config.name_svd_components, config.svd_n_components), random_state=42
+        )
+        self.purpose_svd: TruncatedSVD | None = TruncatedSVD(
+            n_components=min(config.purpose_svd_components, config.svd_n_components), random_state=42
+        )
+        self.type_encoder: OneHotEncoder | None = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+        self._use_separated_text = True
         self.label_encoder = LabelEncoder()
         self.classifier = LGBMClassifier(**config.lgbm_params)
         self.calibrator: TemperatureScaler | None = None
@@ -64,7 +84,7 @@ class TransactionCategorizer:
         self.feature_names: list[str] = []
         self.classes_: np.ndarray | None = None
         self.is_trained = False
-        self.model_version = "1.0"
+        self.model_version = "2.0"
         self.model_id = "untrained"
 
     def prepare_training_data(self) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
@@ -250,18 +270,102 @@ class TransactionCategorizer:
         """Check if the model uses the combined char+word+SVD pipeline."""
         return self.word_vectorizer is not None and self.svd is not None
 
+    @staticmethod
+    def _fit_svd_safe(mat: Any, target_components: int) -> tuple[TruncatedSVD | None, np.ndarray]:
+        """Fit TruncatedSVD with safe component clamping for small or empty matrices."""
+        n_rows, n_cols = mat.shape
+        if n_cols == 0:
+            return None, np.zeros((n_rows, 0), dtype=float)
+        if n_cols == 1 or n_rows <= 2:
+            return None, np.asarray(mat.toarray(), dtype=float)
+        n_comp = min(target_components, n_cols - 1, n_rows - 1)
+        if n_comp < 1:
+            return None, np.asarray(mat.toarray(), dtype=float)
+        svd = TruncatedSVD(n_components=n_comp, random_state=42)
+        return svd, np.asarray(svd.fit_transform(mat), dtype=float)
+
+    @staticmethod
+    def _transform_svd_safe(svd: TruncatedSVD | None, mat: Any) -> np.ndarray:
+        """Transform a sparse matrix through an optional TruncatedSVD."""
+        if mat.shape[1] == 0:
+            return np.zeros((mat.shape[0], 0), dtype=float)
+        if svd is None:
+            return np.asarray(mat.toarray(), dtype=float)
+        return np.asarray(svd.transform(mat), dtype=float)
+
     def _prepare_features(self, X_df: pd.DataFrame, fit: bool = False) -> np.ndarray:
         """Prepare features for ML model."""
         # Get numerical features
         numerical_features = self.feature_extractor.get_numerical_feature_names()
         X_numerical = X_df[numerical_features].fillna(0).values
 
-        # Get text features
+        if self._use_separated_text:
+            names = X_df["merchant_clean"].fillna("").astype(str).str.lower().tolist()
+            purposes = X_df["purpose_clean"].fillna("").astype(str).tolist()
+            ttypes = [
+                [str(tt), str(cur)]
+                for tt, cur in zip(
+                    X_df["transaction_type"].fillna(""),
+                    X_df["currency"].fillna("EUR"),
+                    strict=True,
+                )
+            ]
+            name_dim = min(self.config.name_svd_components, self.config.svd_n_components)
+            purp_dim = min(self.config.purpose_svd_components, self.config.svd_n_components)
+
+            if fit:
+                self.type_encoder = OneHotEncoder(handle_unknown="ignore", sparse_output=False)
+                X_type = np.asarray(self.type_encoder.fit_transform(ttypes), dtype=float)
+
+                self.name_char_vectorizer, nc_mat = _fit_tfidf_safe(
+                    TfidfVectorizer(**self.config.tfidf_char_params), names
+                )
+                self.name_word_vectorizer, nw_mat = _fit_tfidf_safe(
+                    TfidfVectorizer(**self.config.tfidf_word_params), names
+                )
+                X_name_sparse = sparse_hstack([nc_mat, nw_mat], format="csr")
+                self.name_svd, X_name = self._fit_svd_safe(X_name_sparse, name_dim)
+
+                self.purpose_word_vectorizer, pw_mat = _fit_tfidf_safe(
+                    TfidfVectorizer(
+                        analyzer="word",
+                        ngram_range=(1, 2),
+                        min_df=2,
+                        max_df=0.95,
+                        max_features=1500,
+                        sublinear_tf=True,
+                        token_pattern=r"(?u)\b\w{2,}\b",
+                    ),
+                    purposes,
+                )
+                self.purpose_svd, X_purpose = self._fit_svd_safe(pw_mat, purp_dim)
+
+                type_names = [
+                    f"cat_{name}" for name in self.type_encoder.get_feature_names_out(["txn_type", "currency"])
+                ]
+                self.feature_names = (
+                    numerical_features
+                    + type_names
+                    + [f"name_svd_{i}" for i in range(X_name.shape[1])]
+                    + [f"purpose_svd_{i}" for i in range(X_purpose.shape[1])]
+                )
+            else:
+                assert self.type_encoder is not None
+                X_type = np.asarray(self.type_encoder.transform(ttypes), dtype=float)
+                nc_mat = _transform_tfidf_safe(self.name_char_vectorizer, names)
+                nw_mat = _transform_tfidf_safe(self.name_word_vectorizer, names)
+                X_name_sparse = sparse_hstack([nc_mat, nw_mat], format="csr")
+                X_name = self._transform_svd_safe(self.name_svd, X_name_sparse)
+                pw_mat = _transform_tfidf_safe(self.purpose_word_vectorizer, purposes)
+                X_purpose = self._transform_svd_safe(self.purpose_svd, pw_mat)
+
+            return np.hstack([X_numerical, X_type, X_name, X_purpose])
+
+        # Legacy text paths (kept for old saved single-model pickles)
         text_features = X_df["text_combined"].fillna("").values
 
         if self._has_combined_vectorizer:
             assert self.word_vectorizer is not None and self.svd is not None
-            # Combined char + word TF-IDF → SVD (keeps sparse until SVD)
             if fit:
                 X_char = self.char_vectorizer.fit_transform(text_features)
                 X_word = self.word_vectorizer.fit_transform(text_features)
@@ -274,17 +378,13 @@ class TransactionCategorizer:
                 X_text_sparse = sparse_hstack([X_char, X_word])
                 X_text = self.svd.transform(X_text_sparse)
         else:
-            # Legacy single-vectorizer path (for old saved models)
             if fit:
                 X_text = self.char_vectorizer.fit_transform(text_features).toarray()
                 self.feature_names = numerical_features + [f"text_{i}" for i in range(X_text.shape[1])]
             else:
                 X_text = self.char_vectorizer.transform(text_features).toarray()
 
-        # X_text is dense (SVD output or .toarray()) — safe to hstack
-        X_combined = np.hstack([X_numerical, X_text])
-
-        return X_combined
+        return np.hstack([X_numerical, X_text])
 
     def predict_with_confidence(self, transactions: list[TransactionInput]) -> list[TransactionPrediction]:
         """Predict categories with confidence scores.
@@ -474,6 +574,13 @@ class TransactionCategorizer:
             "char_vectorizer": self.char_vectorizer,
             "word_vectorizer": self.word_vectorizer,
             "svd": self.svd,
+            "name_char_vectorizer": self.name_char_vectorizer,
+            "name_word_vectorizer": self.name_word_vectorizer,
+            "purpose_word_vectorizer": self.purpose_word_vectorizer,
+            "name_svd": self.name_svd,
+            "purpose_svd": self.purpose_svd,
+            "type_encoder": self.type_encoder,
+            "use_separated_text": self._use_separated_text,
             "label_encoder": self.label_encoder,
             "feature_names": self.feature_names,
             "classes_": self.classes_,
@@ -529,6 +636,13 @@ class TransactionCategorizer:
         self.char_vectorizer = model_data.get("char_vectorizer", model_data.get("text_vectorizer"))
         self.word_vectorizer = model_data.get("word_vectorizer", None)
         self.svd = model_data.get("svd", None)
+        self._use_separated_text = bool(model_data.get("use_separated_text", False))
+        self.name_char_vectorizer = model_data.get("name_char_vectorizer", None)
+        self.name_word_vectorizer = model_data.get("name_word_vectorizer", None)
+        self.purpose_word_vectorizer = model_data.get("purpose_word_vectorizer", None)
+        self.name_svd = model_data.get("name_svd", None)
+        self.purpose_svd = model_data.get("purpose_svd", None)
+        self.type_encoder = model_data.get("type_encoder", None)
 
         self.is_trained = True
 

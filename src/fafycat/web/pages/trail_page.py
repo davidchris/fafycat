@@ -34,6 +34,11 @@ _META_LABELS = {
     "seen_log": "Merchant seen in training (log)",
     "log_amount": "Amount (log)",
     "amount_sign": "Amount sign",
+    "linear_top": "Linear top probability",
+    "knn_top": "Similarity kNN top probability",
+    "max_sim": "Nearest merchant similarity",
+    "merchant_purity": "Merchant category purity",
+    "rule_tier": "Rule match tier",
 }
 
 _TRIGGER_LABELS = {
@@ -65,13 +70,16 @@ def _prediction_card(ev: PredictionEventView) -> Div:
     decision = {"auto_accepted": "auto-accepted", "kept_review": "your category kept"}.get(
         ev.decision, "sent to review"
     )
+    has_extra_voters = bool(ev.linear_top or ev.knn_top)
     if ev.rule_pattern is None:
-        rule = P("No merchant rule matched, so the two models decided alone.", cls="text-secondary text-sm")
+        model_label = "the models" if has_extra_voters else "the two models"
+        rule = P(f"No merchant rule matched, so {model_label} decided alone.", cls="text-secondary text-sm")
     else:
         if ev.rule_weight:
             vote = f"voting with weight {ev.rule_weight:.2f}"
         elif ev.meta_features:
-            vote = "read by the stacked ensemble beside the two models"
+            model_label = "the four models" if has_extra_voters else "the two models"
+            vote = f"read by the stacked ensemble beside {model_label}"
         elif ev.source == "ensemble":
             vote = "carrying no weight in this model"
         else:
@@ -82,6 +90,22 @@ def _prediction_card(ev: PredictionEventView) -> Div:
             A("All rules", href="/rules", cls="text-secondary"),
             cls="text-sm",
         )
+    voter_tables = [
+        _ranked_table("LightGBM", ev.lgbm_top, ev.lgbm_weight),
+        *([_ranked_table("Linear", ev.linear_top)] if ev.linear_top else []),
+        _ranked_table("Naive Bayes", ev.nb_top, ev.nb_weight),
+        *([_ranked_table("Similarity kNN", ev.knn_top)] if ev.knn_top else []),
+        _ranked_table(
+            "Merchant rule",
+            ev.rule_top,
+            ev.rule_weight,
+            empty="no rule matched" if ev.rule_pattern is None else "not recorded",
+        ),
+        _ranked_table("Ensemble", ev.ensemble_top),
+    ]
+    grid_cols = (
+        "grid-cols-1 md:grid-cols-2 lg:grid-cols-3" if has_extra_voters else "grid-cols-1 md:grid-cols-2 lg:grid-cols-4"
+    )
     return Div(
         Div(
             Span(f"Prediction {_TRIGGER_LABELS.get(ev.trigger, ev.trigger)}", cls="font-semibold"),
@@ -93,18 +117,7 @@ def _prediction_card(ev: PredictionEventView) -> Div:
             cls="mt-1",
         ),
         rule,
-        Div(
-            _ranked_table("LightGBM", ev.lgbm_top, ev.lgbm_weight),
-            _ranked_table("Naive Bayes", ev.nb_top, ev.nb_weight),
-            _ranked_table(
-                "Merchant rule",
-                ev.rule_top,
-                ev.rule_weight,
-                empty="no rule matched" if ev.rule_pattern is None else "not recorded",
-            ),
-            _ranked_table("Ensemble", ev.ensemble_top),
-            cls="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4 mt-3",
-        ),
+        Div(*voter_tables, cls=f"grid {grid_cols} gap-4 mt-3"),
         *([_meta_table(ev.meta_features)] if ev.meta_features else []),
         cls="card mb-4",
     )
