@@ -129,57 +129,67 @@ class MLConfig(BaseModel):
     use_ensemble: bool = True
     ensemble_cv_folds: int = 5
 
-    # LightGBM parameters. Optuna-tuned for the shape (5x5 CV macro F1), then
-    # cut to size in experiments/00-lgbm-capacity: on ~3k rows the log-loss
-    # bottoms out near 80 trees; 1000 was 13x past that point. Re-derive
-    # n_estimators when the labelled set grows a lot.
+    # LightGBM parameters: natural class priors (class_weight=None avoids
+    # rare-class probability inflation), moderate tree depth, and 80 trees
+    # calibrated out-of-fold.
     lgbm_params: dict[str, Any] = Field(
         default_factory=lambda: {
             "n_estimators": 80,
-            "num_leaves": 63,
-            "max_depth": 8,
+            "num_leaves": 31,
+            "max_depth": 7,
             "learning_rate": 0.043,
             "feature_fraction": 0.475,
             "bagging_fraction": 0.92,
             "bagging_freq": 9,
-            "min_child_samples": 30,
+            "min_child_samples": 25,
             "reg_alpha": 3.3e-05,
             "reg_lambda": 7.0e-05,
-            "class_weight": "balanced",
+            "class_weight": None,
             "random_state": 42,
             "n_jobs": training_threads(),
             "verbose": -1,
         }
     )
 
-    # TF-IDF parameters for LightGBM (char + word vectorizers with SVD)
+    # TF-IDF and SVD parameters for LightGBM (separate merchant and purpose SVD)
     tfidf_char_params: dict[str, Any] = Field(
         default_factory=lambda: {
-            "max_features": 1000,
+            "max_features": 2000,
             "analyzer": "char_wb",
             "ngram_range": (3, 5),
             "min_df": 2,
             "max_df": 0.95,
+            "sublinear_tf": True,
         }
     )
     tfidf_word_params: dict[str, Any] = Field(
         default_factory=lambda: {
-            "max_features": 500,
+            "max_features": 1000,
             "analyzer": "word",
             "ngram_range": (1, 2),
             "min_df": 2,
             "max_df": 0.95,
+            "sublinear_tf": True,
+            "token_pattern": r"(?u)\b\w{2,}\b",
         }
     )
     svd_n_components: int = 100
+    name_svd_components: int = 48
+    purpose_svd_components: int = 40
 
-    # Naive Bayes parameters
-    nb_alpha: float = 1.0
+    # Naive Bayes voter parameters
+    nb_alpha: float = 0.25
     nb_use_complement: bool = True
-    nb_max_features: int = 2000
+    nb_max_features: int = 6000
 
-    # L2 strength of the stacked ensemble's logistic regression. Chosen by
-    # 3-fold log-loss over {0.03, 0.1, 0.3, 1.0} in experiments/02-stacked-gate.
+    # Sparse linear and similarity-kNN voter parameters
+    linear_c: float = 3.0
+    knn_k: int = 15
+    knn_tau: float = 0.07
+
+    # L2 regularization strength for the class-symmetric level-1 stack.
+    stack_l2: float = 1.0
+    # Legacy alias kept for configuration/test compatibility.
     stack_l2_c: float = 0.03
 
     confidence_thresholds: dict[str, float] = Field(default_factory=lambda: {"high": 0.9, "medium": 0.7, "low": 0.5})

@@ -5,7 +5,14 @@ from datetime import date
 import pytest
 
 from fafycat.core.models import TransactionInput
-from fafycat.ml.feature_extractor import FeatureExtractor, MerchantCleaner, TextPreprocessor
+from fafycat.ml.feature_extractor import (
+    SECTOR_FEATURE_NAMES,
+    FeatureExtractor,
+    MerchantCleaner,
+    TextPreprocessor,
+    brand_key,
+    extract_sector_flags,
+)
 
 
 class TestMerchantCleaner:
@@ -279,6 +286,43 @@ class TestFeatureExtractor:
         assert "netflix" in text
         assert "monthly" in text
         assert "subscription" in text
+
+    def test_brand_key_normalizes_rails_legal_suffixes_and_branch_numbers(self):
+        """Payment rail prefixes, legal suffixes, and branch digits collapse to the same brand key."""
+        assert brand_key("VISA REWE Markt 42") == "REWE MARKT"
+        assert brand_key("REWE Markt GmbH 99") == "REWE MARKT"
+        assert brand_key("PayPal *Spotify AB") == "SPOTIFY"
+        assert brand_key("") == ""
+
+    def test_sector_flags_match_whole_words_phrases_and_german_compounds(self):
+        """Sector indicators fire on whole words, phrases, and compound suffixes without substring noise."""
+        idx = {name: i for i, name in enumerate(SECTOR_FEATURE_NAMES)}
+
+        assert extract_sector_flags("DM Drogerie Markt")[idx["sec_drugstore"]] == 1.0
+        assert extract_sector_flags("Media Markt Online")[idx["sec_electronics"]] == 1.0
+        assert extract_sector_flags("Stadtapotheke am Markt")[idx["sec_pharmacy"]] == 1.0
+        assert extract_sector_flags("Hausratversicherung Beitrag")[idx["sec_insurance"]] == 1.0
+        assert extract_sector_flags("Subproject Totalcare")[idx["sec_fuel"]] == 0.0
+
+    def test_enriched_features_populated(self):
+        """Amount/cents, value-date lag, transaction type, and sector flags are extracted."""
+        extractor = FeatureExtractor()
+        txn = TransactionInput(
+            date=date(2026, 3, 15),
+            value_date=date(2026, 3, 17),
+            name="VISA DM Drogerie 42",
+            purpose="Transaction Type: Purchase Apple Pay",
+            amount=-19.99,
+        )
+        features = extractor.extract_features(txn)
+        assert features["is_99_cents"] == 1
+        assert features["is_exact_euro"] == 0
+        assert features["value_date_lag"] == 2
+        assert features["transaction_type"] == "purchase"
+        assert features["is_visa"] == 1
+        assert features["is_wallet_pay"] == 1
+        assert features["sec_drugstore"] == 1
+        assert features["brand_key"] == "DM DROGERIE"
 
 
 if __name__ == "__main__":

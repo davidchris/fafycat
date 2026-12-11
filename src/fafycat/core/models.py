@@ -128,7 +128,9 @@ class PredictionDetail(BaseModel):
     rule_category_id: int | None = None
     rule_confidence: float | None = None
     lgbm_probs: dict[int, float] = Field(default_factory=dict)
+    linear_probs: dict[int, float] = Field(default_factory=dict)
     nb_probs: dict[int, float] = Field(default_factory=dict)
+    knn_probs: dict[int, float] = Field(default_factory=dict)
     rule_probs: dict[int, float] = Field(default_factory=dict)
     """What the Merchant Rule voted, empty when no rule matched."""
     ensemble_probs: dict[int, float] = Field(default_factory=dict)

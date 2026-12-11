@@ -19,6 +19,7 @@ from fafycat.core.models import ModelMetrics, TransactionInput, TransactionPredi
 from fafycat.data.csv_processor import CSVProcessor, create_synthetic_transactions
 from fafycat.ml.categorizer import TransactionCategorizer
 from fafycat.ml.ensemble_categorizer import EnsembleCategorizer
+from fafycat.ml.stack import META_NAMES
 
 # ---------------------------------------------------------------------------
 # Module-scoped fixtures (train once, share across tests in this file)
@@ -201,16 +202,20 @@ class TestEnsembleCategorizerTraining:
         session, transactions = seeded_db
         derive = EnsembleCategorizer._training_split_rules
         seen: list[int] = []
+        seen_weights: list[int] = []
 
-        def spy(txns, labels):
+        def spy(txns, labels, weights=None):
             seen.append(len(txns))
-            return derive(txns, labels)
+            assert weights is not None and len(weights) == len(txns)
+            seen_weights.append(len(weights))
+            return derive(txns, labels, weights)
 
         monkeypatch.setattr(EnsembleCategorizer, "_training_split_rules", staticmethod(spy))
 
         results = EnsembleCategorizer(session, ml_config).train()
 
         assert len(seen) == results["n_folds"], "one rule set per fold"
+        assert seen_weights == seen
         # Each fold's rules must not see the rows they are scored against.
         assert all(n < results["n_training_samples"] for n in seen)
         assert seen[0] == pytest.approx((1 - 1 / results["n_folds"]) * results["n_training_samples"], abs=1)
@@ -228,5 +233,5 @@ class TestEnsembleCategorizerTraining:
             assert 0.0 <= pred.confidence_score <= 1.0
             assert "nb_text_features" in pred.feature_contributions
             assert pred.detail is not None and pred.detail.source == "ensemble"
-            assert len(pred.detail.meta_features) == 14
+            assert set(pred.detail.meta_features) == set(META_NAMES)
             assert sum(pred.detail.ensemble_probs.values()) == pytest.approx(1.0, abs=1e-3)  # rounded to 4 places

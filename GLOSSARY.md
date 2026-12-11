@@ -53,7 +53,7 @@ The confidence score at or above which a Prediction is eligible for auto-accept.
 _Avoid_: confidence threshold
 
 **Merchant Rule**:
-A mapping from a Merchant Pattern to a category, derived from Human Labels and Trusted Auto-accepts on every training run and refreshed for one pattern after each review. A rule matches a merchant exactly, or partially when every word of its pattern appears as a whole word in the merchant's pattern; a partial match speaks with less confidence, and the most specific matching rule wins. In the ensemble a rule is a third voter beside LightGBM and Naive Bayes; the stack reads its vote as meta features, and every Prediction Event records the vote.
+A mapping from a Merchant Pattern to a category, derived from Human Labels and Trusted Auto-accepts on every training run and refreshed for one pattern after each review. A rule matches a merchant exactly, or partially when every word of its pattern appears as a whole word in the merchant's pattern; a partial match speaks with less confidence, and the most specific matching rule wins. In the ensemble, multi-tier rules (exact/sign-split, brand key, validated IBAN, SEPA Creditor-ID, and whole-word partial matching) vote beside LightGBM, Sparse Linear, Naive Bayes, and Similarity kNN; the class-symmetric stack reads their votes and context features, and every Prediction Event records the vote.
 _Avoid_: merchant mapping (the table name), pattern
 
 **Audit Trail**:
@@ -61,7 +61,7 @@ The append-only record of how a transaction got its category: its Prediction Eve
 _Avoid_: history, log
 
 **Prediction Event**:
-One Prediction Pipeline run's full output for one transaction: what the Merchant Rule, LightGBM, and Naive Bayes each proposed, the meta features the stack read, the model identity, and the decision against the Auto-approve Threshold.
+One Prediction Pipeline run's full output for one transaction: what the Merchant Rule, LightGBM, Sparse Linear, Naive Bayes, and Similarity kNN each proposed, the meta features the stack read, the model identity, and the decision against the Auto-approve Threshold.
 _Avoid_: prediction record, explanation
 
 **Review Event**:

@@ -13,6 +13,7 @@ which category a row ranks first.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
@@ -54,6 +55,48 @@ def fold_count(y: np.ndarray, n_splits: int) -> int:
     """
     smallest = int(np.bincount(y).min()) if len(y) else 0
     return max(2, min(n_splits, smallest))
+
+
+def make_rare_aware_folds(y: np.ndarray, n_splits: int = 5, seed: int = 0) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Build cross-validation folds that keep rare classes (< n_splits samples) intact.
+
+    Regular classes (count >= ``n_splits``) are split with standard
+    :class:`StratifiedKFold`. Rare classes (1 <= count < ``n_splits``) are
+    distributed round-robin across distinct folds so every class with >= 2
+    samples appears in at least one training fold for every validation split,
+    while singleton classes appear in ``n_splits - 1`` training folds and are
+    evaluated once out-of-fold.
+
+    Args:
+        y: Integer class labels, length ``n``.
+        n_splits: Desired number of folds.
+        seed: Random seed for shuffling and rare-class offsets.
+
+    Returns:
+        List of ``(train_idx, val_idx)`` index arrays.
+    """
+    n = len(y)
+    effective_splits = max(2, min(n_splits, n))
+    fold_ids = np.full(n, -1, dtype=int)
+    rng = np.random.default_rng(seed)
+    counts = Counter(int(c) for c in y)
+
+    regular_mask = np.array([counts[int(c)] >= effective_splits for c in y])
+    reg_idx = np.where(regular_mask)[0]
+    if len(reg_idx) > 0:
+        skf = StratifiedKFold(n_splits=effective_splits, shuffle=True, random_state=seed)
+        for fold, (_, val_pos) in enumerate(skf.split(np.zeros(len(reg_idx)), y[reg_idx])):
+            fold_ids[reg_idx[val_pos]] = fold
+
+    for cls, cnt in sorted(counts.items()):
+        if cnt < effective_splits:
+            idx = np.where(y == cls)[0]
+            perm = rng.permutation(idx)
+            offset = int(rng.integers(0, effective_splits))
+            for j, row_i in enumerate(perm):
+                fold_ids[row_i] = (offset + j) % effective_splits
+
+    return [(np.where(fold_ids != f)[0], np.where(fold_ids == f)[0]) for f in range(effective_splits)]
 
 
 def oof_probs(

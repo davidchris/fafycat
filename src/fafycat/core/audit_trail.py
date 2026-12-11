@@ -70,7 +70,9 @@ def record_prediction_event(
         nb_weight=detail.nb_weight if detail else None,
         rule_weight=detail.rule_weight if detail else None,
         lgbm_probs=json.dumps(detail.lgbm_probs) if detail else None,
+        linear_probs=json.dumps(detail.linear_probs) if detail and detail.linear_probs else None,
         nb_probs=json.dumps(detail.nb_probs) if detail else None,
+        knn_probs=json.dumps(detail.knn_probs) if detail and detail.knn_probs else None,
         rule_probs=json.dumps(detail.rule_probs) if detail and detail.rule_probs else None,
         ensemble_probs=json.dumps(detail.ensemble_probs) if detail else None,
         meta_features=json.dumps(detail.meta_features) if detail and detail.meta_features else None,
@@ -131,7 +133,9 @@ class PredictionEventView:
     nb_weight: float | None
     rule_weight: float | None = None
     lgbm_top: list[Ranked] = field(default_factory=list)
+    linear_top: list[Ranked] = field(default_factory=list)
     nb_top: list[Ranked] = field(default_factory=list)
+    knn_top: list[Ranked] = field(default_factory=list)
     rule_top: list[Ranked] = field(default_factory=list)
     ensemble_top: list[Ranked] = field(default_factory=list)
     meta_features: dict[str, float] = field(default_factory=dict)
@@ -203,7 +207,9 @@ def get_trail(db: Session, transaction_id: str) -> TransactionTrail | None:
                 nb_weight=cast(float | None, e.nb_weight),
                 rule_weight=cast(float | None, e.rule_weight),
                 lgbm_top=top(e.lgbm_probs),
+                linear_top=top(e.linear_probs),
                 nb_top=top(e.nb_probs),
+                knn_top=top(e.knn_probs),
                 rule_top=top(e.rule_probs),
                 ensemble_top=top(e.ensemble_probs),
                 meta_features=json.loads(str(e.meta_features)) if e.meta_features else {},
