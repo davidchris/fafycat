@@ -6,6 +6,10 @@ from pathlib import Path
 import numpy as np
 
 
+class IncompatibleModelError(Exception):
+    """The saved model file exists, but this version of FafyCat cannot load it."""
+
+
 def model_fingerprint(model_path: Path) -> str:
     """Stable identity of a saved model file: first 12 hex chars of its SHA-256."""
     digest = hashlib.sha256()

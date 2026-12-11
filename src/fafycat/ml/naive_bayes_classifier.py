@@ -77,6 +77,7 @@ class NaiveBayesTextClassifier:
         self.label_encoder = LabelEncoder()
         self.classes_: np.ndarray | None = None
         self.feature_names_: list[str] = []
+        self._single_class = False
         self.is_fitted = False
 
     def _extract_text_features(self, transactions: list[TransactionInput]) -> list[str]:
@@ -138,6 +139,11 @@ class NaiveBayesTextClassifier:
 
         labels_encoded = self.label_encoder.fit_transform(labels)
         self.classes_ = np.asarray(self.label_encoder.classes_)
+        if len(self.classes_) == 1:
+            self._single_class = True
+            self.is_fitted = True
+            return self
+        self._single_class = False
 
         X_text = self._build_matrix(transactions, fit=True)
         self.classifier.fit(X_text, labels_encoded, sample_weight=sample_weight)
@@ -151,6 +157,8 @@ class NaiveBayesTextClassifier:
         if not transactions:
             n_cls = len(self.classes_) if self.classes_ is not None else 0
             return np.zeros((0, n_cls), dtype=float)
+        if self._single_class:
+            return np.ones((len(transactions), 1), dtype=float)
         X_text = self._build_matrix(transactions, fit=False)
         return self.classifier.predict_proba(X_text)
 

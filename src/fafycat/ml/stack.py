@@ -407,7 +407,15 @@ class SymmetricStack:
         sw = np.ones(n, dtype=float) if sample_weight is None else np.asarray(sample_weight, dtype=float)
 
         if n_classes < 2 or len(present) < 2:
-            self.w_ = np.zeros(x_tensor.shape[-1], dtype=float)
+            w = np.zeros(x_tensor.shape[-1], dtype=float)
+            if n_classes >= 2 and self.voter_names_:
+                voter_weight = 1.0 / len(self.voter_names_)
+                for j, fname in enumerate(names):
+                    if fname.endswith("_logp"):
+                        w[j] = voter_weight
+                    elif fname == "rule_logp_exact":
+                        w[j] = 0.5
+            self.w_ = w
             self.temp_ = 1.0
             return self
 

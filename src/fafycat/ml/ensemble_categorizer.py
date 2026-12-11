@@ -42,7 +42,7 @@ from .merchant_mapper import (
     lookup_purity,
     merchant_purity_map,
 )
-from .model_identity import model_fingerprint, probs_by_category
+from .model_identity import IncompatibleModelError, model_fingerprint, probs_by_category
 from .naive_bayes_classifier import NaiveBayesTextClassifier
 from .similarity_voter import SimilarityKNNVoter
 from .stack import META_NAMES, SymmetricStack, Voters, lookup_seen, meta_features, seen_counts
@@ -58,10 +58,6 @@ Naive Bayes, Similarity-kNN), Multi-Tier Merchant Rules (exact/sign, brand,
 mod-97 IBAN, Creditor-ID, partial), class-symmetric conditional logit stack with
 OOF calibration, rare-category support, and live incremental KNN/rule refresh.
 """
-
-
-class IncompatibleModelError(Exception):
-    """The saved model file exists, but this version of FafyCat cannot load it."""
 
 
 def rule_probability_vector(rule: MerchantMapping | None, class_ids: list[int]) -> np.ndarray | None:
@@ -446,8 +442,7 @@ class EnsembleCategorizer:
             oof.knn[test_idx] = self._align_probas(knn_probs, knn.classes_, class_ids)
             oof.max_sim[test_idx] = knn_sim
 
-            # Two-arg call preserves compatibility with tests monkeypatching _training_split_rules.
-            rules = self._training_split_rules(fold_txns, fold_labels)
+            rules = self._training_split_rules(fold_txns, fold_labels, fold_weights)
             matches, votes, voted, tiers, supports = multi_tier_rule_votes(rules, held_out, class_ids)
             assert oof.rule_tier is not None and oof.rule_support is not None and oof.purity is not None
             oof.rule_vote[test_idx], oof.rule_hit[test_idx] = votes, voted
@@ -765,6 +760,7 @@ class EnsembleCategorizer:
             "purpose_svd": self.lgbm_component.purpose_svd,
             "type_encoder": self.lgbm_component.type_encoder,
             "use_separated_text": self.lgbm_component._use_separated_text,
+            "numerical_feature_names": self.lgbm_component.numerical_feature_names_,
             "label_encoder": self.lgbm_component.label_encoder,
             "feature_names": self.lgbm_component.feature_names,
             "classes_": self.lgbm_component.classes_,
@@ -840,6 +836,12 @@ class EnsembleCategorizer:
         self.lgbm_component.purpose_svd = lgbm_data["purpose_svd"]
         self.lgbm_component.type_encoder = lgbm_data["type_encoder"]
         self.lgbm_component._use_separated_text = bool(lgbm_data["use_separated_text"])
+        self.lgbm_component.numerical_feature_names_ = list(
+            lgbm_data.get(
+                "numerical_feature_names",
+                self.lgbm_component.feature_extractor.get_numerical_feature_names(),
+            )
+        )
         self.lgbm_component.is_trained = True
 
         self.linear_component = ensemble_data["linear_component"]

@@ -98,6 +98,7 @@ class SparseLinearClassifier:
         self.scaler = StandardScaler()
         self.clf = LogisticRegression(C=c, max_iter=max_iter, solver="lbfgs")
         self.classes_: np.ndarray | None = None
+        self._single_class = False
         self.is_fitted = False
 
     def _build_matrix(self, transactions: list[TransactionInput], *, fit: bool) -> csr_matrix:
@@ -188,6 +189,13 @@ class SparseLinearClassifier:
         """Train the sparse linear voter on labeled transactions."""
         if len(transactions) != len(labels):
             raise ValueError("Number of transactions must match number of labels")
+        unique_classes = np.unique(labels)
+        if len(unique_classes) == 1:
+            self.classes_ = unique_classes
+            self._single_class = True
+            self.is_fitted = True
+            return self
+        self._single_class = False
         X = self._build_matrix(transactions, fit=True)
         self.clf = LogisticRegression(C=self.c, max_iter=self.max_iter, solver="lbfgs")
         self.clf.fit(X, labels, sample_weight=sample_weight)
@@ -202,4 +210,6 @@ class SparseLinearClassifier:
         if not transactions:
             n_cls = len(self.classes_) if self.classes_ is not None else 0
             return np.zeros((0, n_cls), dtype=float)
+        if self._single_class:
+            return np.ones((len(transactions), 1), dtype=float)
         return self.clf.predict_proba(self._build_matrix(transactions, fit=False))

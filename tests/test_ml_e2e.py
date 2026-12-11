@@ -202,16 +202,20 @@ class TestEnsembleCategorizerTraining:
         session, transactions = seeded_db
         derive = EnsembleCategorizer._training_split_rules
         seen: list[int] = []
+        seen_weights: list[int] = []
 
-        def spy(txns, labels):
+        def spy(txns, labels, weights=None):
             seen.append(len(txns))
-            return derive(txns, labels)
+            assert weights is not None and len(weights) == len(txns)
+            seen_weights.append(len(weights))
+            return derive(txns, labels, weights)
 
         monkeypatch.setattr(EnsembleCategorizer, "_training_split_rules", staticmethod(spy))
 
         results = EnsembleCategorizer(session, ml_config).train()
 
         assert len(seen) == results["n_folds"], "one rule set per fold"
+        assert seen_weights == seen
         # Each fold's rules must not see the rows they are scored against.
         assert all(n < results["n_training_samples"] for n in seen)
         assert seen[0] == pytest.approx((1 - 1 / results["n_folds"]) * results["n_training_samples"], abs=1)

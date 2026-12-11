@@ -128,6 +128,15 @@ class TestSepaFieldParser:
         # Bad check digits (00 instead of 89) must be rejected.
         assert parser.extract_iban("IBAN: DE00 3704 0044 0532 0130 00") is None
 
+    def test_iban_stops_at_account_boundary_before_purpose_words(self):
+        """Valid shorter IBANs followed by purpose words are not swallowed into invalid matches."""
+        parser = SepaFieldParser()
+        assert parser.extract_iban("AT611904300234573201 Rent") == "AT611904300234573201"
+        assert parser.extract_iban("IBAN: AT61 1904 3002 3457 3201 Rent") == "AT611904300234573201"
+        assert parser.extract_iban("IBAN: DE89 3704 0044 0532 0130 00 BIC COBADEFFXXX") == "DE89370400440532013000"
+        # Trailing alphanumeric characters glued to an IBAN violate the token boundary.
+        assert parser.extract_iban("DE89370400440532013000EXTRA") is None
+
     def test_mandate_ref_english_label(self):
         """English Mandate Reference label is recognized."""
         parser = SepaFieldParser()

@@ -362,3 +362,97 @@ class TestEnsembleV3EndToEnd:
         assert resp.status_code == 200
         for label in ("LightGBM", "Linear", "Naive Bayes", "Similarity kNN", "Merchant rule", "Ensemble"):
             assert label in resp.text, label
+
+    def test_two_categories_with_singleton_second_category_trains_cleanly(self, db_session):
+        """A fold holding out the only sample of a 2nd category contains 1 class and must not crash."""
+        cat_a = CategoryORM(name="groceries", type="spending")
+        cat_b = CategoryORM(name="rare_singleton", type="spending")
+        db_session.add_all([cat_a, cat_b])
+        db_session.flush()
+
+        for i in range(52):
+            d = date(2025, 1, 1) + timedelta(days=i * 2)
+            db_session.add(
+                TransactionORM(
+                    id=f"maj-{i:03d}",
+                    date=d,
+                    value_date=d,
+                    name=f"EDEKA Markt {i % 3}",
+                    purpose="Kartenzahlung Einkauf",
+                    amount=-35.0 - (i % 7),
+                    currency="EUR",
+                    import_batch="seed",
+                    category_id=cat_a.id,
+                    is_reviewed=True,
+                )
+            )
+        db_session.add(
+            TransactionORM(
+                id="sing-001",
+                date=date(2025, 6, 1),
+                value_date=date(2025, 6, 1),
+                name="Special Annual Permit",
+                purpose="Jahresgebuehr Ausweis",
+                amount=-120.0,
+                currency="EUR",
+                import_batch="seed",
+                category_id=cat_b.id,
+                is_reviewed=True,
+            )
+        )
+        db_session.commit()
+
+        ensemble = EnsembleCategorizer(db_session, MLConfig())
+        summary = ensemble.train()
+
+        assert summary["n_classes"] == 2
+        preds = ensemble.predict_with_confidence(
+            [
+                _txn("EDEKA Markt 1", "Kartenzahlung Einkauf", -40.0),
+                _txn("Special Annual Permit", "Jahresgebuehr Ausweis", -120.0),
+            ]
+        )
+        assert [p.predicted_category_id for p in preds] == [int(cat_a.id), int(cat_b.id)]
+
+    def test_oof_rule_builder_applies_training_weights(self):
+        """1 human label (w=1.0) vs 4 trusted auto-accepts (w=0.5) gives 2/3 weighted share (< 80%), no rule."""
+        txns = [_txn("Corner Shop", "Order", -15.0, day=i) for i in range(5)]
+        labels = np.array([1, 2, 2, 2, 2])
+        weights = np.array([1.0, 0.5, 0.5, 0.5, 0.5])
+
+        unweighted = EnsembleCategorizer._training_split_rules(txns, labels)
+        weighted = EnsembleCategorizer._training_split_rules(txns, labels, weights)
+
+        assert unweighted.match_transaction(_txn("Corner Shop"))[0] is not None
+        assert weighted.match_transaction(_txn("Corner Shop"))[0] is None
+
+    def test_single_model_load_rejects_legacy_schema_and_roundtrips_current(self, db_session, tmp_path):
+        """Legacy v1 single-model categorizer.pkl raises IncompatibleModelError instead of failing at predict."""
+        from fafycat.ml.categorizer import TransactionCategorizer
+
+        legacy_path = tmp_path / "categorizer_v1.pkl"
+        legacy_path.write_bytes(
+            pickle.dumps(
+                {
+                    "model_version": "1.0",
+                    "classifier": None,
+                    "label_encoder": None,
+                    "feature_names": ["amount", "svd_0"],
+                    "classes_": np.array([1, 2]),
+                }
+            )
+        )
+        with pytest.raises(IncompatibleModelError, match="Retrain"):
+            TransactionCategorizer(db_session, MLConfig()).load_model(legacy_path)
+
+        # Round-trip a trained v2.0 single-model categorizer cleanly.
+        self._seed_db(db_session)
+        cat = TransactionCategorizer(db_session, MLConfig())
+        cat.train()
+        v2_path = tmp_path / "categorizer_v2.pkl"
+        cat.save_model(v2_path)
+
+        reloaded = TransactionCategorizer(db_session, MLConfig())
+        reloaded.load_model(v2_path)
+        preds = reloaded.predict_with_confidence([_txn("EDEKA Markt 1", "Kartenzahlung Einkauf", -42.0)])
+        assert len(preds) == 1 and 0.0 <= preds[0].confidence_score <= 1.0

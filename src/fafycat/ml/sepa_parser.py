@@ -21,10 +21,92 @@ class SepaFieldParser:
         r"(?:Gl(?:ae|ä)ubiger-?ID|Creditor\s*ID):?\s*([A-Z]{2}\d{2}[A-Z0-9]{3}[A-Z0-9]+)", re.IGNORECASE
     )
 
-    # IBAN candidate extraction (ISO 13616): 2-letter country + 2 check digits + 11..30 alphanumeric BBAN chars.
-    # Word boundaries prevent matching inside VISA ARN reference numbers (e.g. "ARN74..."),
-    # and extract_iban() verifies the ISO 13616 mod-97 checksum.
-    _IBAN_CANDIDATE = re.compile(r"\b([A-Z]{2}\d{2})(?:\s?[A-Z0-9]{4}){3,6}(?:\s?[A-Z0-9]{1,4})?\b")
+    # Start anchor for IBAN candidates (ISO 13616: 2-letter country code + 2 check digits).
+    # Word boundary prevents matching inside VISA ARN reference numbers (e.g. "ARN74...").
+    _IBAN_START = re.compile(r"\b([A-Z]{2}\d{2})")
+
+    # Official ISO 13616 IBAN lengths by country code so extraction stops at the exact
+    # account boundary even when followed by space-separated purpose text (e.g. "AT61... Rent").
+    _IBAN_COUNTRY_LENGTHS: dict[str, int] = {
+        "AD": 24,
+        "AE": 23,
+        "AL": 28,
+        "AT": 20,
+        "AZ": 28,
+        "BA": 20,
+        "BE": 16,
+        "BG": 22,
+        "BH": 22,
+        "BR": 29,
+        "BY": 28,
+        "CH": 21,
+        "CR": 22,
+        "CY": 28,
+        "CZ": 24,
+        "DE": 22,
+        "DK": 18,
+        "DO": 28,
+        "EE": 20,
+        "EG": 29,
+        "ES": 24,
+        "FI": 18,
+        "FO": 18,
+        "FR": 27,
+        "GB": 22,
+        "GE": 22,
+        "GI": 23,
+        "GL": 18,
+        "GR": 27,
+        "GT": 28,
+        "HR": 21,
+        "HU": 28,
+        "IE": 22,
+        "IL": 23,
+        "IQ": 23,
+        "IS": 26,
+        "IT": 27,
+        "JO": 30,
+        "KW": 30,
+        "KZ": 20,
+        "LB": 28,
+        "LC": 32,
+        "LI": 21,
+        "LT": 20,
+        "LU": 20,
+        "LV": 21,
+        "LY": 25,
+        "MC": 27,
+        "MD": 24,
+        "ME": 22,
+        "MK": 19,
+        "MR": 27,
+        "MT": 31,
+        "MU": 30,
+        "NL": 18,
+        "NO": 15,
+        "PK": 24,
+        "PL": 28,
+        "PS": 29,
+        "PT": 25,
+        "QA": 29,
+        "RO": 24,
+        "RS": 22,
+        "SA": 24,
+        "SC": 31,
+        "SE": 24,
+        "SI": 19,
+        "SK": 24,
+        "SM": 27,
+        "ST": 25,
+        "SV": 28,
+        "TL": 23,
+        "TN": 24,
+        "TR": 26,
+        "UA": 29,
+        "VA": 22,
+        "VG": 24,
+        "XK": 20,
+    }
 
     # Mandate reference via MREF+ marker
     _MANDATE_MREF = re.compile(r"MREF\+\S+")
@@ -73,10 +155,13 @@ class SepaFieldParser:
     _ML_LONG_ALNUM_ID = re.compile(r"\b[A-Z]{0,4}\d{6,}[A-Z0-9]*\b", re.IGNORECASE)
     _ML_DIGITS = re.compile(r"\b\d{3,}\b")
 
-    @staticmethod
-    def is_valid_iban(iban: str) -> bool:
-        """Validate an unspaced uppercase IBAN using the ISO 13616 mod-97 checksum."""
+    @classmethod
+    def is_valid_iban(cls, iban: str) -> bool:
+        """Validate an unspaced uppercase IBAN via ISO 13616 country length and mod-97 checksum."""
         if not (15 <= len(iban) <= 34) or not iban[:2].isalpha() or not iban[2:4].isdigit():
+            return False
+        expected_len = cls._IBAN_COUNTRY_LENGTHS.get(iban[:2])
+        if expected_len is not None and len(iban) != expected_len:
             return False
         rearranged = iban[4:] + iban[:4]
         digits = "".join(str(ord(ch) - 55) if ch.isalpha() else ch for ch in rearranged)
@@ -102,17 +187,45 @@ class SepaFieldParser:
         return None
 
     def extract_iban(self, text: str) -> str | None:
-        """Extract the first valid IBAN (ISO 13616, verified via mod-97 checksum).
+        """Extract the first valid IBAN (ISO 13616, verified via country length & mod-97).
 
-        Handles both spaced (DE89 3704 0044 ...) and unspaced formats while
-        rejecting false positives like VISA Acquirer Reference Numbers (ARN...).
+        Handles both spaced (``DE89 3704 0044 ...``) and unspaced formats, stopping
+        at the actual account boundary even when followed by purpose words (e.g.
+        ``AT611904300234573201 Rent``), while rejecting false positives such as
+        VISA Acquirer Reference Numbers (``ARN...``).
         """
         if not text:
             return None
-        for match in self._IBAN_CANDIDATE.finditer(text.upper()):
-            candidate = re.sub(r"\s+", "", match.group(0))
-            if self.is_valid_iban(candidate):
-                return candidate
+        upper = text.upper()
+        n = len(upper)
+        for match in self._IBAN_START.finditer(upper):
+            country = match.group(1)[:2]
+            expected_len = self._IBAN_COUNTRY_LENGTHS.get(country)
+            max_len = expected_len if expected_len is not None else 34
+
+            buf: list[str] = list(match.group(1))
+            pos = match.end()
+            while pos < n and len(buf) < max_len:
+                ch = upper[pos]
+                if ch.isascii() and ch.isalnum():
+                    buf.append(ch)
+                    pos += 1
+                elif ch == " " and pos + 1 < n and upper[pos + 1].isascii() and upper[pos + 1].isalnum():
+                    # Check candidate boundary before consuming the next space-separated group.
+                    if expected_len is None and len(buf) >= 15:
+                        cand = "".join(buf)
+                        if self.is_valid_iban(cand):
+                            return cand
+                    pos += 1
+                else:
+                    break
+
+            # Candidate must end on a non-alphanumeric boundary (not inside a longer token).
+            if pos < n and upper[pos].isascii() and upper[pos].isalnum():
+                continue
+            cand = "".join(buf)
+            if self.is_valid_iban(cand):
+                return cand
         return None
 
     def extract_iban_bank_prefix(self, text: str) -> str:
